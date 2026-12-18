@@ -265,7 +265,7 @@ Windows 7 is a release blocker for Windows artifacts. macOS build/signing is ind
 - WebDAV and shared folder passwords
 - Syncthing / CT 105 / sync provisioner
 - Filestash as a product dependency
-- Migrating old WebDAV or Garage customer data automatically
+- Migrating old Garage customer data. Old WebDAV data is copied once by hand with `box-rui-cam/scripts/webdav-to-spaces.sh` (rclone, `{bucket}/{customer}/{path}`, single PUT so the ETag is the MD5 and paired computers adopt their local copies without a transfer).
 - Conflict-copy UX
 - Per-device deletion permissions
 - Desktop storage-vendor picker
