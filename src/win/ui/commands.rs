@@ -538,7 +538,7 @@ unsafe fn start_update_install(hwnd: HWND, url: String) {
     let _ = ShowWindow(GetDlgItem(hwnd, IDC_UPDATE_LINK as i32), SW_HIDE);
     let raw = hwnd.0 as isize;
     std::thread::spawn(move || {
-        let _ = crate::updater::download_and_replace(&url, |pct| {
+        let result = crate::updater::download_and_replace(&url, |pct| {
             let m = Box::new(format!("Downloading: {pct}%"));
             unsafe {
                 PostMessageW(
@@ -550,6 +550,10 @@ unsafe fn start_update_install(hwnd: HWND, url: String) {
                 .ok();
             }
         });
+        // Success exits the process; a failure leaves this version running.
+        if let Err(error) = result {
+            crate::logs::append(&format!("Update install failed: {error}"));
+        }
     });
 }
 
