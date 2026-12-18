@@ -81,7 +81,7 @@ Never launch from `target/debug` or `target/release`. Confirm: 0 errors · proce
 
 ## Release
 
-`./build-macos.sh` / `.\build-windows.ps1` for cycles; `./release.sh` for `vX.Y.Z` (always ships Windows and Mac together). Do not force-move tags unless repairing.
+`./build-macos.sh` / `.\build-windows.ps1` for cycles; `./release.sh` for `vX.Y.Z` (always ships Windows and Mac together in one GitHub release, marked **Latest**, never pre-release). Do not force-move tags unless repairing.
 
 ## Win32 Gotchas
 

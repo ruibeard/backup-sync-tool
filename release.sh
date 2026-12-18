@@ -38,10 +38,6 @@ scp -q -o BatchMode=yes "$WIN_HOST:$WIN_REPO/$WIN" "$WIN_HOST:$WIN_REPO/$WIN_BUN
 MAC="$(ls dist/macos/backupsynctool-macos-*.tar.gz | head -1)"
 [[ -f "$MAC" ]] || { echo "missing mac tarball" >&2; exit 1; }
 
-# Only main publishes "latest" (what the updater installs). Other branches
-# (live-sync) publish a pre-release so WebDAV customers do not auto-update.
-PRE=(); [[ "$BRANCH" == main ]] || PRE=(--prerelease)
-
 git tag "$TAG"
 git push -u origin "HEAD:$BRANCH"
 git push origin "$TAG"
@@ -52,6 +48,8 @@ else
   sleep 3
   gh release view "$TAG" >/dev/null 2>&1 \
     && gh release upload "$TAG" "$WIN" "$WIN_BUNDLE" "$MAC" --clobber \
-    || gh release create "$TAG" "$WIN" "$WIN_BUNDLE" "$MAC" --generate-notes --title "$TAG" "${PRE[@]}"
+    || gh release create "$TAG" "$WIN" "$WIN_BUNDLE" "$MAC" --generate-notes --title "$TAG" --latest
 fi
+# Every release ships Windows + Mac together and is marked Latest.
+gh release edit "$TAG" --prerelease=false --latest
 echo "ok $TAG (windows + mac)"
