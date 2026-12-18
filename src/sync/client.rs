@@ -16,6 +16,15 @@ pub struct RemoteFile {
     pub modified: String,
 }
 
+/// The customer folder: its files, and whether it is a backup folder.
+#[derive(Debug, Clone)]
+pub struct Listing {
+    pub files: Vec<RemoteFile>,
+    /// Backup folder: this device only uploads. It never downloads, and a
+    /// file deleted here stays in the bucket.
+    pub backup: bool,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Method {
     Get,
@@ -89,15 +98,19 @@ impl SyncApiClient {
         }
     }
 
-    /// Every file in the customer folder.
-    pub fn list_files(&self) -> Result<Vec<RemoteFile>, ApiError> {
+    /// Every file in the customer folder, and the folder's mode.
+    pub fn list_files(&self) -> Result<Listing, ApiError> {
         let resp = self
             .agent
             .get(&format!("{}/api/sync/files", self.base))
             .set("Authorization", &format!("Bearer {}", self.token))
             .call()
             .map_err(map_ureq)?;
-        parse_files(&read_json(resp)?)
+        let parsed = read_json(resp)?;
+        Ok(Listing {
+            files: parse_files(&parsed)?,
+            backup: parsed.get("mode").and_then(|m| m.as_str()) == Some("backup"),
+        })
     }
 
     /// Presigned URLs for one method, one per path, in request order.

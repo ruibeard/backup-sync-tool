@@ -353,7 +353,7 @@ unsafe fn build_ui(
             hi,
             IDC_PAIR_API_BASE,
             &cfg.pair_api_base,
-            "https://backup.rui.cam",
+            "https://box.rui.cam",
             0,
             0,
             1,

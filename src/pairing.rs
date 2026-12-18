@@ -405,20 +405,20 @@ mod tests {
     fn pair_start_response_control_plane_url_optional() {
         let with_url = r#"{
             "code": "ABC123",
-            "approve_url": "https://backup.rui.cam/pair/ABC123",
-            "control_plane_url": "https://backup.rui.cam",
+            "approve_url": "https://box.rui.cam/pair/ABC123",
+            "control_plane_url": "https://box.rui.cam",
             "poll_token": "tok",
             "poll_interval_ms": 2000
         }"#;
         let parsed: PairStartResponse = serde_json::from_str(with_url).unwrap();
         assert_eq!(
             parsed.control_plane_url.as_deref(),
-            Some("https://backup.rui.cam")
+            Some("https://box.rui.cam")
         );
 
         let without_url = r#"{
             "code": "ABC123",
-            "approve_url": "https://backup.rui.cam/pair/ABC123",
+            "approve_url": "https://box.rui.cam/pair/ABC123",
             "poll_token": "tok",
             "poll_interval_ms": 2000
         }"#;

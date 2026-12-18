@@ -4,13 +4,14 @@
 
 Greenfield product. There is no old data and no old client to keep compatible.
 
-Branches: `main` (both repos) is the legacy WebDAV production build and stays untouched. This product lives on `live-sync` in `backup-sync-tool` and `box-rui-cam`. `box-rui-cam` `live-sync` deploys to production (`backup.rui.cam`) through Forge, so every push there is a production deploy.
+Branches: `main` (both repos) is the legacy WebDAV production build and stays untouched. This product lives on `live-sync` in `backup-sync-tool` and `box-rui-cam`. `box-rui-cam` `live-sync` deploys to production (`backup.rui.cam`) through Forge, so every push there is a production deploy. Target: one Laravel site, `box.rui.cam` (with `backup.rui.cam` as an alias, so every app version reaches it). Backup folders are on branch `backup-folders` in both repos until merged; that app build defaults to `box.rui.cam`, so it ships only after Forge serves `box.rui.cam` from this site.
 
 ## Product decisions (locked 2026-07-20)
 
 | Decision | Choice |
 | --- | --- |
 | Sync model | Full multi-device live two-way from day one |
+| Folder kinds | **Sync folder**: two-way (all below). **XD backup**: upload only, see **Backup folders** |
 | Conflicts | Last-writer-wins (no conflict copies) |
 | Control plane | Laravel (pairing, signing, admin file view, revoke) |
 | Bytes host | One S3-compatible bucket: DigitalOcean Spaces in production, any S3 server (rclone) locally |
@@ -87,13 +88,28 @@ An empty listing after a non-empty sync never deletes local files; they upload a
 - Revoke: mark the device revoked. Its token then gets `401`, so it gets no more file URLs. URLs already signed expire within 1 h. Do not delete customer files.
 - Re-pair of the same machine creates a new device row/token and revokes the previous active row for that machine.
 
+### Backup folders
+
+Each customer folder has a kind, in table `folders` (`name`, `kind` = `backup` | `sync`). A folder with no row is `backup` (the WebDAV backups copied in). The admin picks the kind on the approval page (XD backup is preselected when the app reports an XD licence) and can switch it on the customer page; it applies to every device of the folder.
+
+A backup folder only uploads:
+
+| Case | Sync folder | Backup folder |
+| --- | --- | --- |
+| New or changed local file | upload (newer wins) | upload; this computer's copy always wins |
+| File in the bucket only | download | noted in the state, never downloaded |
+| Deleted on the computer | deleted from the bucket | stays in the bucket |
+| Gone from the bucket, still on the computer | deleted locally | uploads again |
+
+Laravel enforces it too: `sync/sign` refuses `DELETE` with `422` (not `401`/`403`, which mean "pair again"), and a `sync/move` with `from` copies without deleting the old key. `php artisan storage:prune-backups` (scheduled daily 03:30; needs the Laravel scheduler on the server) deletes backup-folder files uploaded more than 365 days ago; `--dry-run` lists them. Versioning keeps a pruned file 30 more days.
+
 ## Configuration
 
 The desktop is paired when the config has a device token, device UUID and customer.
 
 ```json
 {
-  "pair_api_base": "https://backup.rui.cam",
+  "pair_api_base": "https://box.rui.cam",
   "watch_folder": "C:\\XDSoftware\\backups",
   "device_token_enc": "DPAPI-or-keychain-handle",
   "device_uuid": "desktop-uuid",
@@ -149,7 +165,7 @@ Admin approval names the customer folder and creates the device, then returns on
 
 Client rejects missing fields. It protects the device token, atomically writes the config, and starts the sync engine. Failed/cancelled/rejected pairing must not replace an active assignment. Laravel keeps only the token hash.
 
-Default `pair_api_base` = `https://backup.rui.cam` (editable + persisted: Windows **CONTROL PLANE URL** on blur + pair; macOS tray **Control plane URL…**).
+Default `pair_api_base` = `https://box.rui.cam` (`backup.rui.cam` is the same site) (editable + persisted: Windows **CONTROL PLANE URL** on blur + pair; macOS tray **Control plane URL…**).
 
 ## Sync protocol (desktop ↔ Laravel)
 
@@ -157,7 +173,7 @@ Authenticated with `Authorization: Bearer <device_token>`. Revoked tokens receiv
 
 | Call | Purpose |
 | --- | --- |
-| `GET /api/sync/files` | Every object under the device's customer folder: `{files:[{path,size,etag,modified}]}` |
+| `GET /api/sync/files` | Every object under the device's customer folder, and its kind: `{files:[{path,size,etag,modified}], mode: "backup"\|"sync"}`. A missing `mode` (older server) means `sync` |
 | `POST /api/sync/sign` | `{method: GET\|PUT\|DELETE, paths:[…]}` (1..500) → `{urls, expires_in}`: one presigned URL per path, same order |
 | `POST /api/sync/move` | `{moves:[{from?,to,etag}]}` (1..100) → `{results:[{etag}\|{error}]}`, same order. With `from`: S3 CopyObject `from`→`to`, check the new ETag equals `etag` (else delete `to` and fail), then delete `from`. Without `from`: copy any stored version (current or old, within the 30 days) whose ETag is `etag`, or `{error:"Not found."}`; nothing is deleted. Laravel caches the customer's version index for 10 min. No bytes leave the store |
 
@@ -184,13 +200,14 @@ On launch (if paired), after approval, and after watch-path save:
 - **Another device moved a file.** A new bucket path with no local file, whose ETag and size match a file this device holds unchanged, is placed from that file: renamed when the old path left the bucket, copied (temp file, then rename) when it stays. This also covers the moment between the server's copy and delete. A failure falls back to a download.
 - Only plain MD5 ETags match (single-part uploads; files are ≤5 GiB, the CopyObject limit).
 
-All approved devices may create, edit, rename, and delete. There is no `can_delete_files` flag.
+All approved devices may create, edit, rename, and delete. There is no `can_delete_files` flag. In a backup folder a delete or rename on the computer never removes a bucket file (see **Backup folders**).
 
 ## Laravel operator surface
 
 - Pairing approve/deny with QR/`approve_url`.
 - Device list + revoke.
-- Customer list and per-customer page: bucket files, per-file version history (30 days), download, restore.
+- Dashboard in two sections, XD backups and sync folders. Amber on a card: a backup folder with no new file for 3 days, or a sync folder whose devices have not checked in for 3 days.
+- Customer list and per-customer page: folder kind switch, bucket files, deleted files, per-file version history (30 days), download, restore.
 - Device last-seen times.
 - Object store configured only in Laravel env (`SPACES_*`).
 
@@ -249,10 +266,10 @@ Windows 7 is a release blocker for Windows artifacts. macOS build/signing is ind
 
 ### Done
 
-- Laravel (`box-rui-cam` `live-sync`): pairing, one shared bucket, `sync/files`, `sync/sign` and `sync/move`, customer page with bucket listing, per-file history, download and restore. Tables: `devices`, `pairing_requests` only.
+- Laravel (`box-rui-cam` `live-sync`): pairing, one shared bucket, `sync/files`, `sync/sign` and `sync/move`, customer page with bucket listing, per-file history, download and restore. Tables: `devices`, `pairing_requests`, `folders` (kind).
 - Desktop: pairing (Win + Mac), in-process sync engine, whole-file sync by real name and path, three-way compare against the bucket listing, FS watcher.
 - Signed file URLs: devices hold no store keys; revoke is the token alone. Signer checked against the AWS SigV4 example.
-- Two-device e2e without Docker: `dev/e2e/two-device-sync.sh` (rclone S3 server + Laravel on scratch SQLite + `two_device_sync_e2e`). `E2E_API=https://backup.rui.cam` runs the same test against a deployed control plane and its real store: no local stack, and an admin approves the two printed codes into one new customer folder. 262 files + 9 MiB seed in ~1.6 s (debug build, single-threaded PHP dev server).
+- Two-device e2e without Docker: `dev/e2e/two-device-sync.sh` (rclone S3 server + Laravel on scratch SQLite + `two_device_sync_e2e`, and `backup_folder_e2e` on a third device paired into a backup folder). `E2E_API=https://box.rui.cam` runs the same test against a deployed control plane and its real store: no local stack, and an admin approves the two printed codes into one new customer folder. 262 files + 9 MiB seed in ~1.6 s (debug build, single-threaded PHP dev server).
 
 ### Roadmap (in order)
 

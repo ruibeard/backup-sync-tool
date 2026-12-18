@@ -10,7 +10,7 @@ Small self-hosted Dropbox: Laravel owns pairing, URL signing and the file view; 
 
 | System | Where |
 | --- | --- |
-| Control plane | Laravel — public `APP_URL`. Desktop `pair_api_base` must match (default `https://backup.rui.cam`; editable + persisted) |
+| Control plane | Laravel — public `APP_URL`. Desktop `pair_api_base` must match (default `https://box.rui.cam`; editable + persisted) |
 | Sync app | this repo — shared core + `src/sync/` engine; Windows shell in `src/win/`, macOS shell in `src/macos/` |
 | Object store | One S3 bucket from Laravel `SPACES_*` env (DigitalOcean Spaces in production; rclone in the local e2e) |
 
@@ -64,7 +64,7 @@ Never launch from `target/debug` or `target/release`. Confirm: 0 errors · proce
 - Pair start sends machine and XD hints.
 - Approval must contain `device_uuid`, `device_token`, and `customer`. It carries no store keys.
 - Desktop validates, protects the token, atomically saves the config, and starts the sync loop.
-- Default `pair_api_base` = `https://backup.rui.cam`; editable + persisted. Optional Laravel `control_plane_url` on pair/start → mismatch log if different.
+- Default `pair_api_base` = `https://box.rui.cam`; editable + persisted. Optional Laravel `control_plane_url` on pair/start → mismatch log if different.
 - API calls use the device token (`sync/files`, `sync/sign`). File PUT/GET/DELETE use the signed URLs, straight to the object store. Never log those URLs.
 - Logs always on under `logs/` in the same app data folder.
 

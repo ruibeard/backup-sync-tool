@@ -530,12 +530,12 @@ fn start_set_control_plane(shared: &Shared) {
             .map(|h| {
                 let base = h.config.pair_api_base.trim();
                 if base.is_empty() {
-                    "https://backup.rui.cam".into()
+                    "https://box.rui.cam".into()
                 } else {
                     h.config.pair_api_base.clone()
                 }
             })
-            .unwrap_or_else(|_| "https://backup.rui.cam".into());
+            .unwrap_or_else(|_| "https://box.rui.cam".into());
         let Some(raw) = notify::prompt_url(
             "Control plane URL",
             "Laravel site root used for pairing (not /api).",
@@ -583,7 +583,7 @@ fn start_pair(shared: &Shared) {
                     .host
                     .lock()
                     .map(|h| h.config.pair_api_base.clone())
-                    .unwrap_or_else(|_| "https://backup.rui.cam".into());
+                    .unwrap_or_else(|_| "https://box.rui.cam".into());
                 let Some(raw) = notify::prompt_url(
                     "Change Server",
                     "Control plane URL used for pairing.",
@@ -648,7 +648,7 @@ fn run_pair_attempt(shared: &Shared) -> PairAttempt {
             Err(_) => return PairAttempt::Failed("host lock poisoned".into()),
         };
         let api_base = if h.config.pair_api_base.trim().is_empty() {
-            "https://backup.rui.cam".into()
+            "https://box.rui.cam".into()
         } else {
             h.config.pair_api_base.clone()
         };

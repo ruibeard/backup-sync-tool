@@ -243,6 +243,8 @@ struct Ctx<'a> {
     /// New paths whose server-side move failed or found no stored copy:
     /// they upload, and are not asked again until the app restarts.
     move_failed: Mutex<HashSet<String>>,
+    /// The folder's mode from the last listing.
+    backup: AtomicBool,
 }
 
 impl Ctx<'_> {
@@ -279,6 +281,7 @@ fn run_loop(cfg: Config, stop: Arc<AtomicBool>, mut reporter: Reporter) {
         files_done: AtomicU64::new(0),
         up_skipped: AtomicU64::new(0),
         move_failed: Mutex::new(HashSet::new()),
+        backup: AtomicBool::new(false),
     };
 
     // No download runs yet: temp files here are left from a killed app.
@@ -352,6 +355,8 @@ enum Decision {
     DeleteLocal,
     /// Neither side has the file any more.
     Forget,
+    /// Backup folder: take the bucket object as synced without moving bytes.
+    Record,
     /// Both sides have it: hash the local file. Equal bytes just update the
     /// state; different bytes take `if_different`.
     Compare(Different),
@@ -401,6 +406,19 @@ fn decide(
         }
         (None, None, Some(_)) => Decision::Forget,
         (None, None, None) => Decision::Skip,
+    }
+}
+
+/// A backup folder only uploads: what the bucket has that this device lacks
+/// is noted, not downloaded; a local delete leaves the bucket copy; a file
+/// gone from the bucket uploads again; a changed local file always uploads.
+fn backup_only(decision: Decision) -> Decision {
+    match decision {
+        Decision::Download => Decision::Record,
+        Decision::DeleteRemote => Decision::Skip,
+        Decision::DeleteLocal => Decision::Upload,
+        Decision::Compare(Different::NewerWins) => Decision::Compare(Different::Upload),
+        other => other,
     }
 }
 
@@ -471,9 +489,16 @@ fn sync_round(
     let before = state.files.len();
     state.files.retain(|rel, _| !ignore.matches(rel));
     out.changed |= state.files.len() != before;
-    let remote: HashMap<String, RemoteFile> = ctx
-        .api
-        .list_files()?
+    let listing = ctx.api.list_files()?;
+    if ctx.backup.swap(listing.backup, Ordering::AcqRel) != listing.backup {
+        logs::append(if listing.backup {
+            "sync: backup folder: upload only, deletes stay in the bucket"
+        } else {
+            "sync: sync folder: two-way"
+        });
+    }
+    let remote: HashMap<String, RemoteFile> = listing
+        .files
         .into_iter()
         .filter(|f| !f.path.ends_with('/') && !is_ignored_path(&f.path) && !ignore.matches(&f.path))
         .map(|f| (f.path.clone(), f))
@@ -517,7 +542,11 @@ fn sync_round(
     // A move without a stored copy uploads: count its bytes up front, and
     // take them off again when the server copies the file.
     let up_total = plan.uploads.iter().map(|u| u.local.size).sum::<u64>()
-        + plan.remote_moves.iter().map(|m| m.upload.local.size).sum::<u64>();
+        + plan
+            .remote_moves
+            .iter()
+            .map(|m| m.upload.local.size)
+            .sum::<u64>();
     let down_total = plan.downloads.iter().map(|d| d.remote.size).sum::<u64>();
     let total_bytes = up_total + down_total;
     let transfer = Transfer {
@@ -669,6 +698,7 @@ fn make_plan(
     tx: &Sender<AppCommand>,
     local_files: u64,
 ) -> Plan {
+    let backup = ctx.backup.load(Ordering::Acquire);
     let mut paths: Vec<String> = files
         .keys()
         .chain(remote.keys())
@@ -707,7 +737,10 @@ fn make_plan(
             }
         };
         let tip = state.files.get(rel);
-        let decision = decide(tip, local, remote.get(rel), keep_local);
+        let mut decision = decide(tip, local, remote.get(rel), keep_local);
+        if backup {
+            decision = backup_only(decision);
+        }
         if let (Some(t), Some(l), Decision::Skip | Decision::DeleteLocal) = (tip, local, decision) {
             if is_md5_etag(&t.etag) && t.size > 0 {
                 let rename = decision == Decision::DeleteLocal;
@@ -734,6 +767,18 @@ fn make_plan(
             }),
             Decision::DeleteRemote => plan.remote_deletes.push(rel.clone()),
             Decision::DeleteLocal => plan.local_deletes.push(rel.clone()),
+            Decision::Record => {
+                let r = &remote[rel];
+                state.files.insert(
+                    rel.clone(),
+                    Synced {
+                        etag: r.etag.clone(),
+                        size: local.map_or(r.size, |l| l.size),
+                        mtime_ns: local.map_or(0, |l| l.mtime_ns),
+                    },
+                );
+                out.changed = true;
+            }
             Decision::Forget => {
                 state.files.remove(rel);
                 out.changed = true;
@@ -955,7 +1000,10 @@ fn pair_remote_moves(
     if pairs.is_empty() {
         return;
     }
-    let moved_from: HashSet<&String> = pairs.values().filter_map(|(from, _)| from.as_ref()).collect();
+    let moved_from: HashSet<&String> = pairs
+        .values()
+        .filter_map(|(from, _)| from.as_ref())
+        .collect();
     plan.remote_deletes.retain(|rel| !moved_from.contains(rel));
     let mut uploads = Vec::new();
     for u in std::mem::take(&mut plan.uploads) {
@@ -1758,6 +1806,29 @@ mod tests {
     }
 
     #[test]
+    fn backup_folder_only_uploads() {
+        let t = tip("aa");
+        let same = local(100);
+        let edited = local(2);
+        let r_same = remote("aa");
+        let r_new = remote("bb");
+        let backup = |tip, local, remote| backup_only(decide(tip, local, remote, false));
+        // Deleted here: the bucket keeps it.
+        assert_eq!(backup(Some(&t), None, Some(&r_same)), Decision::Skip);
+        // In the bucket only: noted, never downloaded.
+        assert_eq!(backup(None, None, Some(&r_new)), Decision::Record);
+        assert_eq!(backup(Some(&t), same, Some(&r_new)), Decision::Record);
+        // Gone from the bucket but still here: upload again.
+        assert_eq!(backup(Some(&t), same, None), Decision::Upload);
+        // Both changed: this computer's copy wins.
+        assert_eq!(
+            backup(Some(&t), edited, Some(&r_new)),
+            Decision::Compare(Different::Upload)
+        );
+        assert_eq!(backup(None, same, None), Decision::Upload);
+    }
+
+    #[test]
     fn quiet_round_needs_a_listing_change() {
         let mut state = SyncState::default();
         state.files.insert("a.txt".into(), tip("e1"));
@@ -1997,6 +2068,93 @@ mod tests {
         assert!(plan.local_deletes.is_empty());
     }
 
+    /// A backup folder against a live Laravel + S3 store (device C of
+    /// `dev/e2e/two-device-sync.sh`): uploads only, and keeps what the
+    /// computer deletes.
+    #[test]
+    #[ignore]
+    fn backup_folder_e2e() {
+        let env = |k: &str| std::env::var(k).unwrap_or_else(|_| panic!("{k} not set"));
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut reporter = Reporter::new(tx);
+        let stop = AtomicBool::new(false);
+        let ctx = Ctx {
+            root: temp_root("e2e-backup"),
+            api: SyncApiClient::new(&env("BST_E2E_API"), &env("BST_E2E_C_TOKEN")),
+            store: FileStore::new(),
+            oversize_logged: Mutex::new(HashSet::new()),
+            stop: &stop,
+            files_done: AtomicU64::new(0),
+            up_skipped: AtomicU64::new(0),
+            move_failed: Mutex::new(HashSet::new()),
+            backup: AtomicBool::new(false),
+        };
+        let mut st = SyncState::default();
+        let mut sync = |st: &mut SyncState| {
+            let out = sync_round(&ctx, st, true, &mut reporter).expect("sync");
+            assert!(!out.retry, "sync wanted a retry");
+        };
+        let listed = |ctx: &Ctx| -> HashMap<String, String> {
+            let listing = ctx.api.list_files().unwrap();
+            assert!(listing.backup, "folder is not a backup folder");
+            listing
+                .files
+                .into_iter()
+                .map(|f| (f.path, f.etag))
+                .collect()
+        };
+
+        // 1. Backups upload.
+        fs::write(ctx.root.join("2026-12-01.zip"), b"backup one").unwrap();
+        fs::write(ctx.root.join("2026-12-02.zip"), b"backup two").unwrap();
+        sync(&mut st);
+        assert_eq!(listed(&ctx).len(), 2);
+
+        // 2. XD prunes an old backup: the bucket keeps it.
+        fs::remove_file(ctx.root.join("2026-12-01.zip")).unwrap();
+        sync(&mut st);
+        sync(&mut st);
+        assert!(
+            listed(&ctx).contains_key("2026-12-01.zip"),
+            "a local delete reached the bucket"
+        );
+        assert!(
+            !ctx.root.join("2026-12-01.zip").exists(),
+            "a pruned backup came back"
+        );
+
+        // 3. A file put into the bucket by someone else is not downloaded.
+        let url = ctx
+            .api
+            .sign(Method::Put, &["from-elsewhere.txt".to_string()])
+            .unwrap();
+        let src = ctx
+            .root
+            .join("..")
+            .join(format!("elsewhere-{}.txt", std::process::id()));
+        fs::write(&src, b"elsewhere").unwrap();
+        ctx.store.put_file(&url[0], &src).unwrap();
+        sync(&mut st);
+        assert!(
+            !ctx.root.join("from-elsewhere.txt").exists(),
+            "backup folder downloaded a file"
+        );
+
+        // 4. The server refuses to sign deletes in a backup folder.
+        let url = ctx
+            .api
+            .sign(Method::Delete, &["2026-12-02.zip".to_string()]);
+        assert!(url.is_err(), "server signed a delete in a backup folder");
+
+        // 5. A quiet round changes nothing.
+        let before = listed(&ctx);
+        sync(&mut st);
+        assert_eq!(before, listed(&ctx));
+
+        let _ = fs::remove_file(&src);
+        let _ = fs::remove_dir_all(&ctx.root);
+    }
+
     /// Two-device run against a live Laravel + S3 store. Set up by
     /// `dev/e2e/two-device-sync.sh`; ignored in normal test runs.
     #[test]
@@ -2017,6 +2175,7 @@ mod tests {
                 files_done: AtomicU64::new(0),
                 up_skipped: AtomicU64::new(0),
                 move_failed: Mutex::new(HashSet::new()),
+                backup: AtomicBool::new(false),
             };
             (ctx, SyncState::default())
         };
@@ -2086,7 +2245,7 @@ mod tests {
         assert!(a.root.join("docs/renamed.txt").exists());
 
         // The state matches the disk and the bucket, so a quiet round does nothing.
-        let listed = a.api.list_files().unwrap();
+        let listed = a.api.list_files().unwrap().files;
         for (tag, ctx, st) in [("A", &a, &sa), ("B", &b, &sb)] {
             assert_eq!(st.files.len(), listed.len(), "{tag} state size");
             for (rel, abs) in scan_files(&ctx.root).unwrap() {
@@ -2120,6 +2279,7 @@ mod tests {
             .api
             .list_files()
             .unwrap()
+            .files
             .iter()
             .map(|f| (f.path.clone(), f.etag.clone()))
             .collect();
@@ -2189,6 +2349,7 @@ mod tests {
             .api
             .list_files()
             .unwrap()
+            .files
             .into_iter()
             .map(|f| f.path)
             .collect();

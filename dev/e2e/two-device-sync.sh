@@ -4,7 +4,7 @@
 #   Devices get signed file URLs from Laravel; only Laravel knows the S3 key.
 # Needs: rclone, php, jq, cargo, and box-rui-cam next to this repo (or LARAVEL_ROOT).
 #
-# E2E_API=https://backup.rui.cam runs the same test against a deployed control plane
+# E2E_API=https://box.rui.cam runs the same test against a deployed control plane
 # and its real object store. No local stack starts: the script prints two approve
 # links and waits until an admin approves both into the same new customer folder.
 set -euo pipefail
@@ -50,7 +50,7 @@ start_local_stack() {
   # Approve a pairing code as a web admin would (login is Google-only).
   cat >"$WORK/approve.php" <<'PHP'
 <?php
-[$_, $root, $code] = $argv;
+[$_, $root, $code, $folder, $kind] = $argv;
 require $root.'/vendor/autoload.php';
 $app = require $root.'/bootstrap/app.php';
 $app->make(Illuminate\Contracts\Console\Kernel::class)->bootstrap();
@@ -59,7 +59,7 @@ $user = App\Models\User::unguarded(fn () => App\Models\User::query()->firstOrCre
     ['name' => 'E2E', 'password' => bcrypt(Illuminate\Support\Str::random(32))],
 ));
 auth()->setUser($user);
-$request = Illuminate\Http\Request::create('/pair/approve', 'POST', ['code' => $code, 'remote_folder' => 'E2E-Shop']);
+$request = Illuminate\Http\Request::create('/pair/approve', 'POST', ['code' => $code, 'remote_folder' => $folder, 'kind' => $kind]);
 $request->setLaravelSession($app['session']->driver());
 $app->instance('request', $request);
 $app->make(App\Http\Controllers\PairingController::class)->approve($request);
@@ -109,11 +109,13 @@ else
   pair_local() {
     local start
     start=$(pair_start "$1")
-    php "$WORK/approve.php" "$LARAVEL_ROOT" "$(jq -r .code <<<"$start")" || exit 1
+    php "$WORK/approve.php" "$LARAVEL_ROOT" "$(jq -r .code <<<"$start")" "${2:-E2E-Shop}" "${3:-sync}" || exit 1
     curl -fsS "$API/api/pair/status/$(jq -r .poll_token <<<"$start")"
   }
   A=$(pair_local A) || { echo "Pairing A failed"; exit 1; }
   B=$(pair_local B) || { echo "Pairing B failed"; exit 1; }
+  C=$(pair_local C E2E-Backup backup) || { echo "Pairing C failed"; exit 1; }
+  export BST_E2E_C_TOKEN=$(jq -r .device_token <<<"$C")
 fi
 
 export BST_E2E_API="$API"
@@ -121,7 +123,10 @@ export BST_E2E_A_TOKEN=$(jq -r .device_token <<<"$A") BST_E2E_A_UUID=$(jq -r .de
 export BST_E2E_B_TOKEN=$(jq -r .device_token <<<"$B") BST_E2E_B_UUID=$(jq -r .device_uuid <<<"$B")
 
 cd "$ROOT"
-if ! cargo test -q two_device_sync_e2e -- --ignored --nocapture; then
+# The backup-folder test needs the local stack (device C).
+TESTS=(two_device_sync_e2e)
+[[ -n "${BST_E2E_C_TOKEN:-}" ]] && TESTS+=(backup_folder_e2e)
+if ! cargo test -q -- --ignored --nocapture --exact "${TESTS[@]/#/sync::tests::}"; then
   [[ -f "$WORK/api.log" ]] && { echo "--- api.log"; tail -40 "$WORK/api.log"; }
   [[ -f "$WORK/rclone.log" ]] && { echo "--- rclone.log"; tail -40 "$WORK/rclone.log"; }
   exit 1

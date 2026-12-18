@@ -345,7 +345,7 @@ impl Default for AppSnapshot {
             pairing: PairingState::Idle,
             work: WorkState::Idle,
             watch_folder: None,
-            pair_api_base: "https://backup.rui.cam".to_string(),
+            pair_api_base: "https://box.rui.cam".to_string(),
             folder_label: String::new(),
             folder_state: String::new(),
             start_at_login: true,
