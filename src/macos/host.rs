@@ -113,6 +113,24 @@ impl SyncHost {
         }
     }
 
+    /// Stop syncing and forget this device's pairing credentials. Local and
+    /// server files are left untouched.
+    pub fn disconnect(&mut self) -> Result<String, String> {
+        self.stop_sync();
+        let previous = self.config.customer.clone();
+        config::clear_pairing(&mut self.config)?;
+        self.reconnect_required.store(false, Ordering::Relaxed);
+        let _ = self.app.send(AppCommand::Disconnected);
+        let msg = if previous.trim().is_empty() {
+            "Disconnected from server.".to_string()
+        } else {
+            format!("Disconnected from {previous}.")
+        };
+        logs::append(&msg);
+        let _ = self.app.send(AppCommand::Activity(format!("! {msg}")));
+        Ok(previous)
+    }
+
     pub fn is_paused(&self) -> bool {
         self.config.sync_paused
     }

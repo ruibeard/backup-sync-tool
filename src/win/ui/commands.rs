@@ -42,6 +42,7 @@ unsafe fn on_command(hwnd: HWND, wp: WPARAM) -> LRESULT {
             let _ = SetForegroundWindow(hwnd);
         }
         x if x == tray::ID_TRAY_PAUSE as u16 => toggle_pause(hwnd),
+        x if x == tray::ID_TRAY_DISCONNECT as u16 => do_disconnect_device(hwnd),
         x if x == tray::ID_TRAY_LOGS as u16 => {
             do_open_logs(hwnd);
         }
@@ -55,9 +56,90 @@ unsafe fn on_command(hwnd: HWND, wp: WPARAM) -> LRESULT {
         IDC_UPDATE_LINK => do_update(hwnd),
         IDC_GITHUB => do_open_repo(hwnd),
         IDC_PAIR_DEVICE => do_pair_device(hwnd),
+        IDC_DISCONNECT_DEVICE => do_disconnect_device(hwnd),
         _ => {}
     }
     LRESULT(0)
+}
+
+unsafe fn do_disconnect_device(hwnd: HWND) {
+    let (paired, customer) = {
+        let st = stmut(hwnd);
+        (is_paired(&st.config), st.config.customer.clone())
+    };
+    if !paired {
+        return;
+    }
+    let prompt = if customer.trim().is_empty() {
+        "Stop syncing and disconnect this computer from the server?\n\nYour local files and server files will not be deleted. You will need to pair again to resume syncing.".to_string()
+    } else {
+        format!(
+            "Stop syncing and disconnect from \"{customer}\"?\n\nYour local files and server files will not be deleted. You will need to pair again to resume syncing."
+        )
+    };
+    if MessageBoxW(
+        hwnd,
+        &hstring(&prompt),
+        &hstring("Disconnect Server"),
+        MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2,
+    )
+    .0 != IDYES.0
+    {
+        return;
+    }
+
+    let watch_folder = {
+        let st = stmut(hwnd);
+        if let Some(cancel) = st.pair_cancel.take() {
+            cancel.store(true, Ordering::Relaxed);
+        }
+        let qr_hwnd = st.pair_qr_hwnd;
+        if !qr_hwnd.0.is_null() && IsWindow(qr_hwnd).as_bool() {
+            DestroyWindow(qr_hwnd).ok();
+        }
+        if let Some(cancel) = st.sync_cancel.take() {
+            cancel.store(true, Ordering::Release);
+        }
+        if let Some(engine) = st.sync_engine.take() {
+            engine.stop();
+        }
+        if let Err(err) = crate::config::clear_pairing(&mut st.config) {
+            notify_user_status(hwnd, "Disconnect failed", C_RED, &err);
+            return;
+        }
+        st.connected = false;
+        st.connecting = false;
+        st.auth_failure_notified = false;
+        st.sync_status_state = UiSyncState::Idle as usize;
+        st.sync_status_text = "Not connected".to_string();
+        st.sync_progress_done = 0;
+        st.sync_progress_total = 0;
+        st.remote_folder_from_xd = false;
+        st.detected_customer = None;
+        let _ = KillTimer(hwnd, IDT_SYNC_ANIM);
+        let _ = st.app.send(crate::app::AppCommand::Disconnected);
+        st.config.watch_folder.clone()
+    };
+
+    let _ = SetWindowTextW(
+        GetDlgItem(hwnd, IDC_REMOTE_FOLDER as i32),
+        &hstring("Waiting for pairing approval"),
+    );
+    let _ = SetWindowTextW(
+        GetDlgItem(hwnd, IDC_SERVER_URL_LABEL as i32),
+        &hstring(&server_display_text(&stmut(hwnd).config)),
+    );
+    apply_pairing_folder_hint(hwnd, &watch_folder);
+    set_tray_idle(hwnd);
+    restore_pair_idle_controls(hwnd);
+    apply_server_readonly(hwnd);
+    set_status_strip_connection(hwnd);
+    let msg = if customer.trim().is_empty() {
+        "Disconnected from server.".to_string()
+    } else {
+        format!("Disconnected from {customer}.")
+    };
+    notify_user(hwnd, &msg);
 }
 
 unsafe fn apply_pairing_folder_hint(hwnd: HWND, watch_folder: &str) {
@@ -271,6 +353,7 @@ unsafe fn do_pair_device(hwnd: HWND) {
     let raw = hwnd.0 as isize;
 
     let _ = ShowWindow(GetDlgItem(hwnd, IDC_PAIR_DEVICE as i32), SW_HIDE);
+    let _ = ShowWindow(GetDlgItem(hwnd, IDC_DISCONNECT_DEVICE as i32), SW_HIDE);
     show_pair_qr_window(hwnd);
     set_status_dot_color(hwnd, C_AMBER);
     set_status_strip_text(hwnd, &format!("Pairing \u{00B7} {api_base}"));

@@ -990,8 +990,10 @@ unsafe fn layout_bridge_section(
 ) -> i32 {
     let st = state_ptr(hwnd);
     let inner_w = (*st).inner_w;
-    let pair_label = if is_paired(cfg) {
-        "Reconnect Server"
+    let paired = is_paired(cfg);
+    let pairing_active = (*st).pair_cancel.is_some();
+    let pair_label = if paired {
+        "Reconnect"
     } else {
         "Connect Server"
     };
@@ -1049,17 +1051,31 @@ unsafe fn layout_bridge_section(
             layout.browse_btn_w,
             BRIDGE_BTN_H,
         );
-        if is_paired(cfg) {
+        if paired {
             place_btn(
                 hwnd,
                 hi,
                 IDC_PAIR_DEVICE,
                 pair_label,
-                M + layout.pair_btn_x,
+                M + layout.reconnect_btn_x,
                 layout.btn_y,
-                layout.pair_btn_w,
+                layout.reconnect_btn_w,
                 BRIDGE_BTN_H,
             );
+            place_btn(
+                hwnd,
+                hi,
+                IDC_DISCONNECT_DEVICE,
+                "Disconnect",
+                M + layout.disconnect_btn_x,
+                layout.btn_y,
+                layout.disconnect_btn_w,
+                BRIDGE_BTN_H,
+            );
+            if pairing_active {
+                let _ = ShowWindow(GetDlgItem(hwnd, IDC_PAIR_DEVICE as i32), SW_HIDE);
+                let _ = ShowWindow(GetDlgItem(hwnd, IDC_DISCONNECT_DEVICE as i32), SW_HIDE);
+            }
             // Folder recovery is managed on the Laravel file shelf.
             let _ = ShowWindow(GetDlgItem(hwnd, IDC_REFRESH_REMOTE as i32), SW_HIDE);
         } else {
@@ -1073,6 +1089,10 @@ unsafe fn layout_bridge_section(
                 layout.pair_btn_w,
                 BRIDGE_BTN_H,
             );
+            if pairing_active {
+                let _ = ShowWindow(GetDlgItem(hwnd, IDC_PAIR_DEVICE as i32), SW_HIDE);
+            }
+            let _ = ShowWindow(GetDlgItem(hwnd, IDC_DISCONNECT_DEVICE as i32), SW_HIDE);
             let _ = ShowWindow(GetDlgItem(hwnd, IDC_REFRESH_REMOTE as i32), SW_HIDE);
         }
     } else {
@@ -1089,6 +1109,7 @@ unsafe fn layout_bridge_section(
         );
         let _ = ShowWindow(GetDlgItem(hwnd, IDC_OPEN_LOCAL_FOLDER as i32), SW_HIDE);
         let _ = ShowWindow(GetDlgItem(hwnd, IDC_PAIR_DEVICE as i32), SW_HIDE);
+        let _ = ShowWindow(GetDlgItem(hwnd, IDC_DISCONNECT_DEVICE as i32), SW_HIDE);
         let _ = ShowWindow(GetDlgItem(hwnd, IDC_REFRESH_REMOTE as i32), SW_HIDE);
     }
 

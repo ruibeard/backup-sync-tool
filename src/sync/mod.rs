@@ -103,6 +103,14 @@ pub struct SyncEngine {
     handle: Option<JoinHandle<()>>,
 }
 
+/// Remove the per-device last-synced state file (called on disconnect).
+pub fn remove_state(device_uuid: &str) {
+    let uuid = device_uuid.trim();
+    if !uuid.is_empty() {
+        let _ = fs::remove_file(state_path(uuid));
+    }
+}
+
 impl SyncEngine {
     pub fn start(cfg: Config, status: Sender<AppCommand>) -> Result<Self, String> {
         if !config::is_paired(&cfg) {

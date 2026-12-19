@@ -23,6 +23,7 @@ unsafe fn on_app_snapshot(hwnd: HWND, lp: LPARAM) -> LRESULT {
             .total_files
             .saturating_sub(snapshot.need_files) as usize;
         st.sync_status_text = match state {
+            _ if !is_paired(&st.config) => "Not connected".into(),
             _ if st.config.sync_paused => "Paused".into(),
             UiSyncState::Checking => "Checking...".into(),
             UiSyncState::Syncing => format!("Syncing {} file(s)...", snapshot.need_files),
@@ -385,7 +386,10 @@ unsafe fn on_tray(hwnd: HWND, lp: LPARAM) -> LRESULT {
             let _ = ShowWindow(hwnd, SW_SHOW);
             let _ = SetForegroundWindow(hwnd);
         }
-        WM_RBUTTONUP => tray::show_tray_menu(hwnd, stmut(hwnd).config.sync_paused),
+        WM_RBUTTONUP => {
+            let st = stmut(hwnd);
+            tray::show_tray_menu(hwnd, st.config.sync_paused, is_paired(&st.config));
+        }
         _ => {}
     }
     LRESULT(0)

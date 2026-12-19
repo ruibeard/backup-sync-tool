@@ -396,6 +396,7 @@ pub enum AppCommand {
     /// Files and bytes in the synced folder.
     FolderSize { files: u64, bytes: u64 },
     EngineFailed(String),
+    Disconnected,
     #[cfg_attr(not(windows), allow(dead_code))] // Windows shell only
     Shutdown,
 }
@@ -576,6 +577,21 @@ fn reduce(state: &mut AppSnapshot, command: AppCommand, events: &Sender<AppEvent
             state.connection = ConnectionState::ReconnectRequired { reason };
             state.work = WorkState::PausedForReconnect;
         }
+        AppCommand::Disconnected => {
+            state.hub_connected = false;
+            state.connection = ConnectionState::Disconnected;
+            state.pairing = PairingState::Idle;
+            state.work = WorkState::Idle;
+            state.folder_label.clear();
+            state.folder_state.clear();
+            state.local_files = 0;
+            state.global_files = 0;
+            state.need_files = 0;
+            state.need_bytes = 0;
+            state.transfer = Transfer::default();
+            state.synced_at = 0;
+            state.folder_bytes = 0;
+        }
         AppCommand::Shutdown => {}
     }
 }
@@ -676,5 +692,31 @@ mod tests {
         );
         assert_eq!(state.activity.back().unwrap().1, "Uploaded Invoices/one.pdf");
         assert_eq!(state.last_event_id, 1);
+    }
+
+    #[test]
+    fn disconnect_resets_connection_and_sync_state() {
+        let mut state = AppSnapshot {
+            connection: ConnectionState::Connected,
+            work: WorkState::Syncing,
+            hub_connected: true,
+            folder_label: "shop-1".into(),
+            folder_state: "syncing".into(),
+            local_files: 12,
+            global_files: 12,
+            need_files: 3,
+            need_bytes: 1024,
+            synced_at: 12345,
+            folder_bytes: 4096,
+            ..AppSnapshot::default()
+        };
+        reduce(&mut state, AppCommand::Disconnected, &mpsc::channel().0);
+        assert_eq!(state.connection, ConnectionState::Disconnected);
+        assert_eq!(state.work, WorkState::Idle);
+        assert!(!state.hub_connected);
+        assert!(state.folder_label.is_empty());
+        assert_eq!(state.need_files, 0);
+        assert_eq!(state.synced_at, 0);
+        assert_eq!(state.folder_bytes, 0);
     }
 }

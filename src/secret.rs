@@ -64,6 +64,11 @@ fn remove_handle_if_replaced(old: &str, new: &str) {
     }
 }
 
+/// Remove a stored device token handle (macOS Keychain; no-op on Windows DPAPI).
+pub fn remove_device_token(encoded: &str) {
+    remove_handle(encoded);
+}
+
 #[cfg(windows)]
 fn remove_handle(_encoded: &str) {}
 

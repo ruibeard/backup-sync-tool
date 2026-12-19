@@ -165,6 +165,8 @@ Admin approval names the customer folder and creates the device, then returns on
 
 Client rejects missing fields. It protects the device token, atomically writes the config, and starts the sync engine. Failed/cancelled/rejected pairing must not replace an active assignment. Laravel keeps only the token hash.
 
+Disconnecting from the desktop (Windows **Disconnect** button / tray menu; macOS status window `⋯` menu / tray **Advanced → Disconnect Server…**) confirms, stops the sync engine, atomically clears the pairing fields (`device_token_enc`, `device_uuid`, `customer`, `server_approved_at`, `sync_paused`), and removes the stored Keychain handle and per-device sync state file. Local and bucket files are left untouched, and `watch_folder` / `pair_api_base` are kept.
+
 Default `pair_api_base` = `https://box.rui.cam` (`backup.rui.cam` is the same site) (editable + persisted: Windows **CONTROL PLANE URL** on blur + pair; macOS tray **Control plane URL…**).
 
 ## Sync protocol (desktop ↔ Laravel)

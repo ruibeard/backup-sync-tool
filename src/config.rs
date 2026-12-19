@@ -184,6 +184,29 @@ pub fn save_pairing_candidate(mut candidate: Config, device_token: &str) -> Resu
     Ok(candidate)
 }
 
+fn cleared_pairing_config(cfg: &Config) -> Config {
+    let mut cleared = cfg.clone();
+    cleared.device_token_enc.clear();
+    cleared.device_uuid.clear();
+    cleared.customer.clear();
+    cleared.server_approved_at = None;
+    cleared.sync_paused = false;
+    cleared
+}
+
+/// Clear pairing credentials, persist the config atomically, and remove the old
+/// secret handle and per-device sync state. Local files and watch folder remain.
+pub fn clear_pairing(cfg: &mut Config) -> Result<(), String> {
+    let old_token = cfg.device_token_enc.clone();
+    let old_uuid = cfg.device_uuid.clone();
+    let cleared = cleared_pairing_config(cfg);
+    save(&cleared).map_err(|error| format!("Could not save disconnected config: {error}"))?;
+    *cfg = cleared;
+    crate::secret::remove_device_token(&old_token);
+    crate::sync::remove_state(&old_uuid);
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -226,5 +249,32 @@ mod tests {
         assert!(normalize_pair_api_base("").is_err());
         assert!(normalize_pair_api_base("backup.example.com").is_err());
         assert!(normalize_pair_api_base("https://backup.example.com/api").is_err());
+    }
+
+    #[test]
+    fn clear_pairing_resets_credentials_and_keeps_local_settings() {
+        let cfg = Config {
+            watch_folder: "/Users/test/Backups".into(),
+            pair_api_base: "https://box.rui.cam".into(),
+            device_token_enc: "kc1:token".into(),
+            device_uuid: "desktop-1".into(),
+            customer: "shop-1".into(),
+            server_approved_at: Some("1784050000".into()),
+            start_with_windows: false,
+            auto_update: false,
+            sync_paused: true,
+        };
+        let cleared = cleared_pairing_config(&cfg);
+        assert!(!is_paired(&cleared));
+        assert!(!needs_repair(&cleared));
+        assert!(cleared.device_token_enc.is_empty());
+        assert!(cleared.device_uuid.is_empty());
+        assert!(cleared.customer.is_empty());
+        assert!(cleared.server_approved_at.is_none());
+        assert!(!cleared.sync_paused);
+        assert_eq!(cleared.watch_folder, "/Users/test/Backups");
+        assert_eq!(cleared.pair_api_base, "https://box.rui.cam");
+        assert!(!cleared.start_with_windows);
+        assert!(!cleared.auto_update);
     }
 }

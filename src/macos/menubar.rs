@@ -83,6 +83,11 @@ define_class!(
         fn bst_control_plane(&self, _: Option<&AnyObject>) {
             with_shared(start_set_control_plane);
         }
+        #[unsafe(method(bstDisconnect:))]
+        fn bst_disconnect(&self, _: Option<&AnyObject>) {
+            close_tray_menu();
+            with_shared(start_disconnect);
+        }
         #[unsafe(method(bstQuit:))]
         fn bst_quit(&self, _: Option<&AnyObject>) {
             if let Some(mtm) = MainThreadMarker::new() {
@@ -381,6 +386,7 @@ fn snapshot_from(host: &SyncHost, update_available: bool) -> StatusSnapshot {
     StatusSnapshot {
         watch_folder: host.config.watch_folder.clone(),
         folder_label: host.config.customer.clone(),
+        paired,
         connected,
         server_status,
         activity_lines: app.activity.iter().rev().cloned().collect(),
@@ -425,6 +431,7 @@ fn open_main_window(shared: &Shared) {
         }
         StatusAction::ChooseWatch => start_set_watch(&shared_cb),
         StatusAction::Pair => start_pair(&shared_cb),
+        StatusAction::Disconnect => start_disconnect(&shared_cb),
         StatusAction::Update => start_update(&shared_cb),
         StatusAction::OpenGithub => {
             status_window::open_url("https://github.com/ruibeard/backup-sync-tool")
@@ -554,6 +561,56 @@ fn start_set_control_plane(shared: &Shared) {
                 logs::append(&format!("menubar: control plane URL → {url}"));
             }
             Err(err) => tip(&shared.tray, &format!("Control plane: {err}")),
+        }
+    });
+}
+
+fn start_disconnect(shared: &Shared) {
+    let customer = match shared.host.try_lock() {
+        Ok(h) => {
+            if !h.is_paired() {
+                return;
+            }
+            h.config.customer.clone()
+        }
+        Err(_) => {
+            tip(&shared.tray, "Already busy…");
+            return;
+        }
+    };
+    if shared.busy.swap(true, Ordering::SeqCst) {
+        tip(&shared.tray, "Already busy…");
+        return;
+    }
+    let shared = shared.clone();
+    thread::spawn(move || {
+        let message = if customer.trim().is_empty() {
+            "Stop syncing and disconnect this computer from the server?\n\nYour local files and server files will not be deleted. You will need to pair again to resume syncing.".to_string()
+        } else {
+            format!(
+                "Stop syncing and disconnect from \"{customer}\"?\n\nYour local files and server files will not be deleted. You will need to pair again to resume syncing."
+            )
+        };
+        if !notify::confirm("Disconnect Server", &message, "Disconnect") {
+            shared.busy.store(false, Ordering::SeqCst);
+            return;
+        }
+        tip(&shared.tray, "Disconnecting…");
+        let result = shared
+            .host
+            .lock()
+            .map_err(|_| "host lock poisoned".to_string())
+            .and_then(|mut host| host.disconnect());
+        shared.busy.store(false, Ordering::SeqCst);
+        match result {
+            Ok(_) => {
+                apply_status(&shared);
+            }
+            Err(err) => {
+                logs::append(&format!("menubar: disconnect failed: {err}"));
+                notify::alert("Backup Sync — Disconnect Failed", &err);
+                apply_status(&shared);
+            }
         }
     });
 }
@@ -1096,22 +1153,24 @@ fn header_view(mtm: MainThreadMarker, t: &MenuTarget, s: &StatusSnapshot) -> Ret
     view.addSubview(&state);
 
     // Right edge of the button = right edge of the times below.
-    let pause = NSButton::new(mtm);
-    pause.setBordered(false);
-    pause.setFrame(NSRect::new(NSPoint::new(MENU_W - EDGE - 22.0, 11.0), NSSize::new(22.0, 22.0)));
-    pause.setAutoresizingMask(objc2_app_kit::NSAutoresizingMaskOptions::ViewMinXMargin);
-    let (sym, tip) = if s.paused { ("play.circle.fill", "Resume") } else { ("pause.circle.fill", "Pause") };
-    if let Some(img) = symbol(sym) {
-        pause.setImage(Some(&img));
+    if s.paired {
+        let pause = NSButton::new(mtm);
+        pause.setBordered(false);
+        pause.setFrame(NSRect::new(NSPoint::new(MENU_W - EDGE - 22.0, 11.0), NSSize::new(22.0, 22.0)));
+        pause.setAutoresizingMask(objc2_app_kit::NSAutoresizingMaskOptions::ViewMinXMargin);
+        let (sym, tip) = if s.paused { ("play.circle.fill", "Resume") } else { ("pause.circle.fill", "Pause") };
+        if let Some(img) = symbol(sym) {
+            pause.setImage(Some(&img));
+        }
+        pause.setImageScaling(objc2_app_kit::NSImageScaling::ScaleProportionallyUpOrDown);
+        pause.setContentTintColor(Some(&NSColor::secondaryLabelColor()));
+        pause.setToolTip(Some(&NSString::from_str(tip)));
+        unsafe {
+            pause.setTarget(Some(target_obj(t)));
+            pause.setAction(Some(sel!(bstTogglePause:)));
+        }
+        view.addSubview(&pause);
     }
-    pause.setImageScaling(objc2_app_kit::NSImageScaling::ScaleProportionallyUpOrDown);
-    pause.setContentTintColor(Some(&NSColor::secondaryLabelColor()));
-    pause.setToolTip(Some(&NSString::from_str(tip)));
-    unsafe {
-        pause.setTarget(Some(target_obj(t)));
-        pause.setAction(Some(sel!(bstTogglePause:)));
-    }
-    view.addSubview(&pause);
     view
 }
 
@@ -1207,6 +1266,10 @@ fn show_tray_menu() {
     adv.addItem(&NSMenuItem::separatorItem(mtm));
     adv.addItem(&menu_item(mtm, &t, "Control plane URL…", Some(sel!(bstControlPlane:))));
     adv.addItem(&menu_item(mtm, &t, "Open Logs", Some(sel!(bstLogs:))));
+    if snap.paired {
+        adv.addItem(&NSMenuItem::separatorItem(mtm));
+        adv.addItem(&menu_item(mtm, &t, "Disconnect Server…", Some(sel!(bstDisconnect:))));
+    }
     let adv_item = row_item(mtm, symbol("slider.horizontal.3"), "Advanced", Some(("›", false)), RowAction::None);
     adv_item.setSubmenu(Some(&adv));
     menu.addItem(&adv_item);

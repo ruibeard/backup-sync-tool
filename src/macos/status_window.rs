@@ -46,6 +46,7 @@ pub enum StatusAction {
     OpenWatch,
     ChooseWatch,
     Pair,
+    Disconnect,
     Update,
     OpenGithub,
     OpenAuthor,
@@ -55,6 +56,7 @@ pub enum StatusAction {
 pub struct StatusSnapshot {
     pub watch_folder: String,
     pub folder_label: String,
+    pub paired: bool,
     pub connected: bool,
     pub server_status: String,
     /// Newest first, each with the Unix time it arrived.
@@ -169,6 +171,49 @@ define_class!(
         #[unsafe(method(actPair:))]
         fn act_pair(&self, _: Option<&AnyObject>) {
             fire(StatusAction::Pair);
+        }
+        #[unsafe(method(actDisconnect:))]
+        fn act_disconnect(&self, _: Option<&AnyObject>) {
+            fire(StatusAction::Disconnect);
+        }
+        #[unsafe(method(actMore:))]
+        fn act_more(&self, _: Option<&AnyObject>) {
+            let Some(mtm) = MainThreadMarker::new() else {
+                return;
+            };
+            let menu = NSMenu::new(mtm);
+            let target_obj = unsafe { &*(self as *const StatusTarget as *const AnyObject) };
+            let reconnect = unsafe {
+                NSMenuItem::initWithTitle_action_keyEquivalent(
+                    NSMenuItem::alloc(mtm),
+                    &NSString::from_str("Reconnect Server…"),
+                    Some(sel!(actPair:)),
+                    &NSString::from_str(""),
+                )
+            };
+            unsafe { reconnect.setTarget(Some(target_obj)) };
+            menu.addItem(&reconnect);
+            menu.addItem(&NSMenuItem::separatorItem(mtm));
+            let disconnect = unsafe {
+                NSMenuItem::initWithTitle_action_keyEquivalent(
+                    NSMenuItem::alloc(mtm),
+                    &NSString::from_str("Disconnect…"),
+                    Some(sel!(actDisconnect:)),
+                    &NSString::from_str(""),
+                )
+            };
+            unsafe { disconnect.setTarget(Some(target_obj)) };
+            menu.addItem(&disconnect);
+
+            let anchor = LIVE.with(|c| c.borrow().as_ref().map(|l| l.widgets.more.clone()));
+            if let Some(btn) = anchor {
+                let h = btn.bounds().size.height;
+                menu.popUpMenuPositioningItem_atLocation_inView(
+                    None,
+                    NSPoint::new(0.0, h + 4.0),
+                    Some(&*btn as &NSView),
+                );
+            }
         }
         #[unsafe(method(actUpdate:))]
         fn act_update(&self, _: Option<&AnyObject>) {
@@ -570,20 +615,33 @@ fn paint(ui: &Widgets, s: &StatusSnapshot) {
     set_text(&ui.server_detail, detail);
 
     let linked = s.connected || s.connecting;
-    // Only shown when there is something to do. "Reconnect Server…" stays
-    // in the tray menu.
     ui.pair.setHidden(linked);
     ui.server_title.setHidden(!linked);
     ui.server_detail.setHidden(!linked);
     ui.server_icon.setHidden(!linked);
-    ui.more.setHidden(!linked);
-    let pair_title = if lower.contains("reconnect") { "Reconnect Server" } else { "Connect Server" };
+    ui.more.setHidden(!s.paired);
+    let pair_w = 140.0;
+    let pair_x = if s.paired {
+        W - PAD - 28.0 - 8.0 - pair_w
+    } else {
+        W - PAD - pair_w
+    };
+    let pair_frame = rect(pair_x, top_y(20.0, BTN_H), pair_w, BTN_H);
+    if ui.pair.frame() != pair_frame {
+        ui.pair.setFrame(pair_frame);
+    }
+    let pair_title = if s.paired || lower.contains("reconnect") {
+        "Reconnect Server"
+    } else {
+        "Connect Server"
+    };
     if ui.pair.title().to_string() != pair_title {
         ui.pair.setTitle(&NSString::from_str(pair_title));
     }
 
     // Sync band: same states and words as Windows.
     let moving = s.syncing && !s.checking;
+    let busy = moving || s.checking || s.connecting;
     let head = if s.paused {
         "Paused".to_string()
     } else if !s.connected && !s.connecting {
@@ -606,7 +664,7 @@ fn paint(ui: &Widgets, s: &StatusSnapshot) {
     };
     ui.pct.setFont(Some(&font));
     ui.pct.setTextColor(Some(&color));
-    ui.bar.setHidden(all_synced);
+    ui.bar.setHidden(!busy);
     set_text(
         &ui.pct,
         &if all_synced && s.synced_at > 0 {
@@ -657,7 +715,6 @@ fn paint(ui: &Widgets, s: &StatusSnapshot) {
     set_text(&ui.detail, &detail_text);
     // While idle the band is one line: the list moves up into the space of
     // the bar and the detail line.
-    let busy = moving || s.checking || s.connecting;
     let shift = if busy { 0.0 } else { BAND_EXTRA };
     let cap_frame = rect(PAD, top_y(150.0 - shift, 16.0), 200.0, 16.0);
     if ui.caption.frame() != cap_frame {
@@ -783,19 +840,19 @@ fn build(mtm: MainThreadMarker) -> Widgets {
     let more = NSButton::new(mtm);
     more.setBordered(false);
     more.setRefusesFirstResponder(true);
-    more.setFrame(rect(W - PAD - more_w + 6.0, top(25.0, 18.0), 18.0, 18.0));
+    more.setFrame(rect(W - PAD - more_w + 5.0, top(24.0, 20.0), 20.0, 20.0));
     if let Some(img) = NSImage::imageWithSystemSymbolName_accessibilityDescription(
-        &NSString::from_str("arrow.triangle.2.circlepath"),
-        Some(&NSString::from_str("Reconnect server")),
+        &NSString::from_str("ellipsis.circle"),
+        Some(&NSString::from_str("Server actions")),
     ) {
         more.setImage(Some(&img));
     }
     more.setImageScaling(NSImageScaling::ScaleProportionallyUpOrDown);
-    more.setToolTip(Some(&NSString::from_str("Reconnect server")));
+    more.setToolTip(Some(&NSString::from_str("Server actions")));
     more.setContentTintColor(Some(&NSColor::secondaryLabelColor()));
     unsafe {
         more.setTarget(Some(&*(&*target as *const StatusTarget as *const AnyObject)));
-        more.setAction(Some(sel!(actPair:)));
+        more.setAction(Some(sel!(actMore:)));
     }
     root.addSubview(&more);
 

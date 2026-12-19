@@ -73,8 +73,9 @@ unsafe fn update_bridge_display(hwnd: HWND) {
 
 unsafe fn restore_pair_idle_controls(hwnd: HWND) {
     let st = stmut(hwnd);
-    let label = if st.auth_failure_notified || is_paired(&st.config) {
-        "Reconnect Server"
+    let paired = is_paired(&st.config);
+    let label = if st.auth_failure_notified || paired {
+        "Reconnect"
     } else {
         "Connect Server"
     };
@@ -256,9 +257,19 @@ unsafe fn update_pair_button_enabled(hwnd: HWND) {
     }
     let st = stmut(hwnd);
     let enabled = watch_folder_is_valid(&st.config.watch_folder);
-    let _ = ShowWindow(pair_hwnd, if enabled { SW_SHOW } else { SW_HIDE });
+    let pairing_active = st.pair_cancel.is_some();
+    let show_pair = enabled && !pairing_active;
+    let _ = ShowWindow(pair_hwnd, if show_pair { SW_SHOW } else { SW_HIDE });
     let _ = EnableWindow(pair_hwnd, enabled);
     let _ = InvalidateRect(pair_hwnd, None, TRUE);
+
+    let disc_hwnd = GetDlgItem(hwnd, IDC_DISCONNECT_DEVICE as i32);
+    if !disc_hwnd.0.is_null() {
+        let show_disc = show_pair && is_paired(&st.config);
+        let _ = ShowWindow(disc_hwnd, if show_disc { SW_SHOW } else { SW_HIDE });
+        let _ = EnableWindow(disc_hwnd, show_disc);
+        let _ = InvalidateRect(disc_hwnd, None, TRUE);
+    }
 
     let refresh_hwnd = GetDlgItem(hwnd, IDC_REFRESH_REMOTE as i32);
     if !refresh_hwnd.0.is_null() {

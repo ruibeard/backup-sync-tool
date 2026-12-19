@@ -577,6 +577,44 @@ fn prompt_url_inner(title: &str, message: &str, default: &str) -> Option<String>
     }
 }
 
+/// Modal yes/cancel confirmation dialog (NSAlert). Safe from a background thread.
+pub fn confirm(title: &str, message: &str, confirm_label: &str) -> bool {
+    let title = title.to_string();
+    let message = message.to_string();
+    let confirm_label = confirm_label.to_string();
+    if MainThreadMarker::new().is_some() {
+        return confirm_inner(&title, &message, &confirm_label);
+    }
+    let (tx, rx) = std::sync::mpsc::channel();
+    Queue::main().exec_async(move || {
+        let _ = tx.send(confirm_inner(&title, &message, &confirm_label));
+    });
+    rx.recv().unwrap_or(false)
+}
+
+fn confirm_inner(title: &str, message: &str, confirm_label: &str) -> bool {
+    let mtm = MainThreadMarker::new().expect("confirm on main");
+    let app = NSApplication::sharedApplication(mtm);
+    app.setActivationPolicy(NSApplicationActivationPolicy::Regular);
+    #[allow(deprecated)]
+    app.activateIgnoringOtherApps(true);
+
+    let alert = objc2_app_kit::NSAlert::new(mtm);
+    alert.setMessageText(&NSString::from_str(title));
+    alert.setInformativeText(&NSString::from_str(message));
+    alert.addButtonWithTitle(&NSString::from_str(confirm_label));
+    alert.addButtonWithTitle(&NSString::from_str("Cancel"));
+
+    let window = alert.window();
+    window.center();
+    window.makeKeyAndOrderFront(None);
+    window.orderFrontRegardless();
+    let response = alert.runModal();
+    restore_accessory_policy();
+
+    response == NSAlertFirstButtonReturn
+}
+
 fn alert_inner(title: &str, message: &str) {
     let mtm = MainThreadMarker::new().expect("alert on main");
     let app = NSApplication::sharedApplication(mtm);
