@@ -19,6 +19,7 @@ Not on every WIP commit/push, **but once a change to the tool is validated (comp
 
 ## Hard Constraints
 
+- **Feature parity**: Windows and macOS must ship the **exact same features** (only native chrome, OS storage/startup plumbing, and Windows-only XD detection differ). Never add or drop a user-facing control/checkbox on only one platform.
 - Rust app in repo root; Windows UI is raw Win32 (`windows-rs`, Win7 SP1 x64 required); macOS is native AppKit. No egui, nwg, webview, Electron, async runtime, AWS SDK, Syncthing, or WebDAV.
 - Blocking `ureq` HTTP only.
 - Config lives in `%LOCALAPPDATA%\BackupSyncTool\backupsynctool.json` (Windows) / `~/Library/Application Support/BackupSyncTool/backupsynctool.json` (macOS). Never write beside the exe.

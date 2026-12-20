@@ -154,6 +154,8 @@ Engine behavior:
 
 ## Desktop UI requirements (Windows & macOS parity)
 
+**Strict feature parity**: Windows and macOS must always have the **exact same user-facing features** — only native UI chrome (Win32 vs AppKit) and OS-specific plumbing (DPAPI vs Keychain, `HKCU\...\Run` vs LaunchAgent, and Windows-only XD Software auto-detection) may differ. Never add a feature to only one OS or remove a control/checkbox from one OS without matching the other.
+
 - **Main window**:
   - Header showing watch folder (clickable to open in Explorer/Finder, folder file count + total size `1,234 files · 2.3 GB`, and Change/Choose action) and server status (destination name, connected/connecting/offline/reconnect state, and connect/reconnect/disconnect actions).
   - **Sync band**: one clean line while idle (`All synced` + `Last sync HH:MM`, **never** "100%" or a bar when done); progress bar, percentage, upload/download byte split & speed, and ETA while active or comparing hashes.
