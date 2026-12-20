@@ -231,6 +231,7 @@ pub fn run() {
     let _ = logs::ensure_logs_dir();
     {
         let mut h = host.lock().expect("host lock");
+        launchd::ensure_synced_on_launch(&h.config);
         if h.is_configured() {
             if let Err(err) = h.restart_sync() {
                 logs::append(&format!("menubar auto-start: {err}"));
@@ -584,13 +585,7 @@ fn start_disconnect(shared: &Shared) {
     }
     let shared = shared.clone();
     thread::spawn(move || {
-        let message = if customer.trim().is_empty() {
-            "Stop syncing and disconnect this computer from the server?\n\nYour local files and server files will not be deleted. You will need to pair again to resume syncing.".to_string()
-        } else {
-            format!(
-                "Stop syncing and disconnect from \"{customer}\"?\n\nYour local files and server files will not be deleted. You will need to pair again to resume syncing."
-            )
-        };
+        let message = config::disconnect_confirm_prompt(&customer);
         if !notify::confirm("Disconnect Server", &message, "Disconnect") {
             shared.busy.store(false, Ordering::SeqCst);
             return;
@@ -699,6 +694,7 @@ enum PairAttempt {
 }
 
 fn run_pair_attempt(shared: &Shared) -> PairAttempt {
+    let cancel = AtomicBool::new(false);
     let (start, api_base) = {
         let h = match shared.host.lock() {
             Ok(host) => host,
@@ -709,7 +705,7 @@ fn run_pair_attempt(shared: &Shared) -> PairAttempt {
         } else {
             h.config.pair_api_base.clone()
         };
-        (h.pair_start_request(), api_base)
+        (h.pair_start_request(&cancel), api_base)
     };
     let start = match start {
         Ok(start) => start,
@@ -730,41 +726,46 @@ fn run_pair_attempt(shared: &Shared) -> PairAttempt {
         }
         thread::sleep(Duration::from_millis(sleep_ms));
         match notify::take_pair_panel_action() {
-            Some(notify::PairPanelAction::Cancel) => return PairAttempt::Cancelled,
-            Some(notify::PairPanelAction::ChangeServer) => return PairAttempt::ChangeServer,
+            Some(notify::PairPanelAction::Cancel) => {
+                cancel.store(true, Ordering::Release);
+                return PairAttempt::Cancelled;
+            }
+            Some(notify::PairPanelAction::ChangeServer) => {
+                cancel.store(true, Ordering::Release);
+                return PairAttempt::ChangeServer;
+            }
             None => {}
         }
-        let status = match crate::pairing::poll_pairing_result(&api_base, &start.poll_token) {
+        let status = match crate::pairing::poll_pairing_cancellable(
+            &api_base,
+            &start.poll_token,
+            &cancel,
+        ) {
             Ok(status) => status,
+            Err(err) if err.kind == crate::pairing::PairingErrorKind::Cancelled => {
+                return PairAttempt::Cancelled;
+            }
             Err(err) if err.is_transient() => {
                 logs::append(&format!("Pair poll retry: {err}"));
                 continue;
             }
             Err(err) => return PairAttempt::Failed(err.to_string()),
         };
-        match status.status.as_str() {
-            "approved" => {
+        match crate::pairing::classify_poll_status(status) {
+            crate::pairing::PairPollOutcome::Approved(approved) => {
                 let result = shared
                     .host
                     .lock()
                     .map_err(|_| "host lock poisoned".to_string())
-                    .and_then(|mut host| host.pair_apply_and_sync(status));
+                    .and_then(|mut host| host.pair_apply_and_sync(approved));
                 return result
                     .map(|_| PairAttempt::Complete)
                     .unwrap_or_else(PairAttempt::Failed);
             }
-            "rejected" => return PairAttempt::Failed("Pairing rejected by server.".into()),
-            "expired" => return PairAttempt::Failed("Pairing code expired. Try again.".into()),
-            "failed" => {
-                return PairAttempt::Failed("Pairing failed on the server. Try again.".into())
+            crate::pairing::PairPollOutcome::Failed { message, .. } => {
+                return PairAttempt::Failed(message);
             }
-            "consumed" => {
-                return PairAttempt::Failed(
-                    "Pairing credentials were already collected. Start a new pairing.".into(),
-                )
-            }
-            "pending" | "waiting" | "provisioning" => tip(&shared.tray, &waiting),
-            other => logs::append(&format!("Pair poll status: {other}")),
+            crate::pairing::PairPollOutcome::Pending => tip(&shared.tray, &waiting),
         }
     }
 }

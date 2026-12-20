@@ -17,6 +17,7 @@ unsafe fn on_create(hwnd: HWND) {
     let hfont_link = mkfont_px_underline("Segoe UI", FONT_LINK_PX, FW_NORMAL.0 as i32);
 
     let mut cfg = crate::config::load();
+    apply_startup(&cfg);
     let remote_folder_from_xd = false;
     // Empty or stale path (e.g. old Desktop\Sync) → XD default when present.
     if !watch_folder_is_valid(&cfg.watch_folder) {
@@ -82,11 +83,6 @@ unsafe fn on_create(hwnd: HWND) {
         detected_customer: None,
         server_tooltip: HWND(std::ptr::null_mut()),
         server_tooltip_text: Vec::new(),
-        status_dot_color: C_RED,
-        server_status_rect: RECT::default(),
-        status_strip_rect: RECT::default(),
-        status_strip_display: String::new(),
-        status_subtitle: String::new(),
         bridge_rect: RECT::default(),
         bridge_progress_rect: RECT::default(),
         bridge_sync_head: String::new(),
@@ -98,9 +94,6 @@ unsafe fn on_create(hwnd: HWND) {
         bridge_icon_cloud,
         inner_w: INNER_W,
         activity_list_rect: RECT::default(),
-        dest_path_rect: RECT::default(),
-        sync_footer_rect: RECT::default(),
-        sync_footer_busy: false,
         hfont,
         hfont_hdr,
         hfont_b,
@@ -114,15 +107,11 @@ unsafe fn on_create(hwnd: HWND) {
         hfont_bridge_check,
         hfont_link,
         br_win: CreateSolidBrush(COLORREF(C_WIN_BG)),
-        br_path_box: CreateSolidBrush(COLORREF(C_DEST_PATH_BG)),
-        br_footer_idle: CreateSolidBrush(COLORREF(C_FOOTER_IDLE_BG)),
-        br_footer_busy: CreateSolidBrush(COLORREF(C_STATUS_BG)),
         br_input: CreateSolidBrush(COLORREF(C_INPUT_BG)),
         focused_edit: 0,
         activity_list_top: 0,
         activity_list_h: 0,
         post_list_gap: 0,
-        sync_row_h: 0,
         post_sync_sect: 0,
         bottom_bar_h: 0,
         min_client_h: 0,
@@ -144,7 +133,6 @@ unsafe fn on_create(hwnd: HWND) {
         &cfg,
         hfont,
         hfont_hdr,
-        hfont_b,
         hfont_small,
         hfont_btn,
         hfont_bridge,
@@ -236,7 +224,6 @@ unsafe fn build_ui(
     cfg: &Config,
     hf: HFONT,
     hf_hdr: HFONT,
-    hf_b: HFONT,
     hf_small: HFONT,
     hf_btn: HFONT,
     hf_bridge: HFONT,
@@ -245,61 +232,16 @@ unsafe fn build_ui(
     let st = &mut *state_ptr(hwnd);
     let mut y = CONTENT_TOP_PAD;
 
-    // ── H6 hero bridge (connection + sync in card) ─────────────────────────────
+    // ── Hero bridge (connection + sync band) ──────────────────────────────────
     {
-        st.status_strip_rect = RECT::default();
-        st.server_status_rect = RECT::default();
-        st.status_strip_display.clear();
-        st.status_subtitle.clear();
-        mkstatic(hwnd, hi, IDC_SERVER_STATUS, "", 0, 0, 1, 1, hf_b);
-        let _ = ShowWindow(GetDlgItem(hwnd, IDC_SERVER_STATUS as i32), SW_HIDE);
         install_server_tooltip(hwnd, hi);
 
         y = layout_bridge_section(hwnd, hi, cfg, y, hf_bridge);
         update_bridge_display(hwnd);
     }
 
-    // Hidden legacy controls (still used for read_ctrls / tooltips)
+    // Hidden backing edit for watch_folder (read/written by browse + read_ctrls)
     {
-        mkstatic(hwnd, hi, IDC_SERVER_HDR, "SERVER", 0, 0, 1, 1, hf_hdr);
-        let _ = ShowWindow(GetDlgItem(hwnd, IDC_SERVER_HDR as i32), SW_HIDE);
-        mkstatic_align(
-            hwnd,
-            hi,
-            IDC_SERVER_URL_LABEL,
-            &server_display_text(cfg),
-            0,
-            0,
-            1,
-            1,
-            hf_small,
-            SS_RIGHT,
-        );
-        let _ = ShowWindow(GetDlgItem(hwnd, IDC_SERVER_URL_LABEL as i32), SW_HIDE);
-        mkstatic(
-            hwnd,
-            hi,
-            IDC_ORIGIN_LABEL,
-            "Backup folder on this PC",
-            0,
-            0,
-            1,
-            1,
-            hf_small,
-        );
-        let _ = ShowWindow(GetDlgItem(hwnd, IDC_ORIGIN_LABEL as i32), SW_HIDE);
-        mkstatic(
-            hwnd,
-            hi,
-            IDC_DEST_LABEL,
-            "Server destination",
-            0,
-            0,
-            1,
-            1,
-            hf_small,
-        );
-        let _ = ShowWindow(GetDlgItem(hwnd, IDC_DEST_LABEL as i32), SW_HIDE);
         mkedit_cue(
             hwnd,
             hi,
@@ -312,54 +254,6 @@ unsafe fn build_ui(
             hf,
         );
         let _ = ShowWindow(GetDlgItem(hwnd, IDC_WATCH_FOLDER as i32), SW_HIDE);
-        let destination_text = destination_display_text(
-            cfg,
-            st.remote_folder_from_xd,
-            st.detected_customer.as_deref(),
-        );
-        st.dest_path_rect = RECT::default();
-        mkstatic(
-            hwnd,
-            hi,
-            IDC_REMOTE_FOLDER,
-            &destination_text,
-            0,
-            0,
-            1,
-            1,
-            hf_small,
-        );
-        let _ = ShowWindow(GetDlgItem(hwnd, IDC_REMOTE_FOLDER as i32), SW_HIDE);
-    }
-
-    // ── CONTROL PLANE (which Laravel install to pair with) ───────────────────
-    {
-        // Hidden compatibility controls: the active server is edited from the
-        // pairing window, not from the main status surface.
-        mkstatic(
-            hwnd,
-            hi,
-            IDC_PAIR_API_LABEL,
-            "CONTROL PLANE URL",
-            0,
-            0,
-            1,
-            1,
-            hf_hdr,
-        );
-        let _ = ShowWindow(GetDlgItem(hwnd, IDC_PAIR_API_LABEL as i32), SW_HIDE);
-        mkedit_cue(
-            hwnd,
-            hi,
-            IDC_PAIR_API_BASE,
-            &cfg.pair_api_base,
-            "https://box.rui.cam",
-            0,
-            0,
-            1,
-            hf,
-        );
-        let _ = ShowWindow(GetDlgItem(hwnd, IDC_PAIR_API_BASE as i32), SW_HIDE);
     }
 
     // ── RECENT ACTIVITY ───────────────────────────────────────────────────────
@@ -412,46 +306,8 @@ unsafe fn build_ui(
         load_activity_history(hwnd);
         y += lb_h;
         st.post_list_gap = PAD;
-        y += PAD;
-
-        st.sync_row_h = 0;
-        st.sync_footer_rect = RECT {
-            left: M,
-            top: y,
-            right: M + INNER_W,
-            bottom: y,
-        };
-        let footer_pad_x = 10;
-        let footer_pad_y = 8;
-        let retry_btn_x = M + INNER_W;
-        mkstatic(
-            hwnd,
-            hi,
-            IDC_SYNC_STATUS,
-            "All synced",
-            M + footer_pad_x,
-            y + footer_pad_y,
-            retry_btn_x - M - footer_pad_x - PAD,
-            LBL_H,
-            hf_small,
-        );
-        mkstatic_align(
-            hwnd,
-            hi,
-            IDC_SYNC_ETA,
-            "",
-            M + INNER_W - footer_pad_x - 76,
-            y + footer_pad_y,
-            76,
-            LBL_H,
-            hf_small,
-            SS_RIGHT,
-        );
-        let _ = ShowWindow(GetDlgItem(hwnd, IDC_SYNC_STATUS as i32), SW_HIDE);
-        let _ = ShowWindow(GetDlgItem(hwnd, IDC_SYNC_ETA as i32), SW_HIDE);
-        y += SYNC_FOOTER_H;
         st.post_sync_sect = SECT;
-        y += SECT;
+        y += PAD + SECT;
     }
 
     // ── BOTTOM BAR ────────────────────────────────────────────────────────────
@@ -811,25 +667,6 @@ unsafe fn mklb(
     c
 }
 
-unsafe fn mkprogress(hwnd: HWND, hi: HINSTANCE, id: u16, x: i32, y: i32, w: i32, h: i32) -> HWND {
-    let c = CreateWindowExW(
-        WINDOW_EX_STYLE::default(),
-        w!("msctls_progress32"),
-        w!(""),
-        WS_CHILD | WS_VISIBLE,
-        x,
-        y,
-        w,
-        h,
-        hwnd,
-        HMENU(id as usize as *mut _),
-        hi,
-        None,
-    );
-    SendMessageW(c, PBM_SETRANGE32, WPARAM(0), LPARAM(100));
-    c
-}
-
 unsafe fn install_server_tooltip(hwnd: HWND, hi: HINSTANCE) {
     let tooltip = CreateWindowExW(
         WINDOW_EX_STYLE::default(),
@@ -856,13 +693,7 @@ unsafe fn install_server_tooltip(hwnd: HWND, hi: HINSTANCE) {
         .chain(std::iter::once(0))
         .collect();
 
-    for target_id in [
-        IDC_SERVER_HDR,
-        IDC_SERVER_STATUS,
-        IDC_SERVER_URL_LABEL,
-        IDC_PAIR_DEVICE,
-        IDC_REFRESH_REMOTE,
-    ] {
+    for target_id in [IDC_PAIR_DEVICE, IDC_DISCONNECT_DEVICE] {
         let target = GetDlgItem(hwnd, target_id as i32);
         if target.0.is_null() {
             continue;
@@ -1076,8 +907,6 @@ unsafe fn layout_bridge_section(
                 let _ = ShowWindow(GetDlgItem(hwnd, IDC_PAIR_DEVICE as i32), SW_HIDE);
                 let _ = ShowWindow(GetDlgItem(hwnd, IDC_DISCONNECT_DEVICE as i32), SW_HIDE);
             }
-            // Folder recovery is managed on the Laravel file shelf.
-            let _ = ShowWindow(GetDlgItem(hwnd, IDC_REFRESH_REMOTE as i32), SW_HIDE);
         } else {
             place_btn(
                 hwnd,
@@ -1093,7 +922,6 @@ unsafe fn layout_bridge_section(
                 let _ = ShowWindow(GetDlgItem(hwnd, IDC_PAIR_DEVICE as i32), SW_HIDE);
             }
             let _ = ShowWindow(GetDlgItem(hwnd, IDC_DISCONNECT_DEVICE as i32), SW_HIDE);
-            let _ = ShowWindow(GetDlgItem(hwnd, IDC_REFRESH_REMOTE as i32), SW_HIDE);
         }
     } else {
         let choose_w = BRIDGE_PAIR_BTN_W;
@@ -1110,7 +938,6 @@ unsafe fn layout_bridge_section(
         let _ = ShowWindow(GetDlgItem(hwnd, IDC_OPEN_LOCAL_FOLDER as i32), SW_HIDE);
         let _ = ShowWindow(GetDlgItem(hwnd, IDC_PAIR_DEVICE as i32), SW_HIDE);
         let _ = ShowWindow(GetDlgItem(hwnd, IDC_DISCONNECT_DEVICE as i32), SW_HIDE);
-        let _ = ShowWindow(GetDlgItem(hwnd, IDC_REFRESH_REMOTE as i32), SW_HIDE);
     }
 
     y += card_h;
@@ -1125,27 +952,6 @@ unsafe fn layout_bridge_section(
         y += sync_band_h(&*st);
     } else {
         (*st).bridge_progress_rect = RECT::default();
-    }
-
-    let prog = GetDlgItem(hwnd, IDC_SYNC_PROGRESS as i32);
-    if prog.0.is_null() {
-        let prog_hwnd = mkprogress(hwnd, hi, IDC_SYNC_PROGRESS, 0, 0, 1, 1);
-        SendMessageW(
-            prog_hwnd,
-            PBM_SETBARCOLOR,
-            WPARAM(0),
-            LPARAM(C_BLUE as isize),
-        );
-        SendMessageW(
-            prog_hwnd,
-            PBM_SETBKCOLOR,
-            WPARAM(0),
-            LPARAM(C_PROGRESS_TRACK as isize),
-        );
-        let _ = ShowWindow(prog_hwnd, SW_HIDE);
-    } else {
-        let _ = ShowWindow(prog, SW_HIDE);
-        SetWindowPos(prog, None, 0, 0, 1, 1, SWP_NOZORDER).ok();
     }
 
     y += GAP;
@@ -1173,34 +979,6 @@ fn server_tooltip_text(cfg: &Config) -> String {
     lines.join("\n")
 }
 
-fn server_display_text(cfg: &Config) -> String {
-    if cfg.pair_api_base.trim().is_empty() {
-        "Control plane not configured".to_string()
-    } else {
-        cfg.pair_api_base.trim().to_string()
-    }
-}
-
-fn destination_display_text(
-    cfg: &Config,
-    remote_folder_from_xd: bool,
-    detected_customer: Option<&str>,
-) -> String {
-    if is_paired(cfg) {
-        return cfg.customer.clone();
-    }
-    if remote_folder_from_xd && !cfg.customer.trim().is_empty() {
-        if let Some(customer) = detected_customer.and_then(non_empty_str) {
-            return format!("{customer} ({})", cfg.customer);
-        }
-        return cfg.customer.clone();
-    }
-    if !cfg.customer.trim().is_empty() {
-        return cfg.customer.clone();
-    }
-    "Waiting for pairing approval".to_string()
-}
-
 fn non_empty_str(value: &str) -> Option<&str> {
     let trimmed = value.trim();
     (!trimmed.is_empty()).then_some(trimmed)
@@ -1215,13 +993,7 @@ unsafe fn update_server_tooltip(hwnd: HWND) {
         .encode_utf16()
         .chain(std::iter::once(0))
         .collect();
-    for target_id in [
-        IDC_SERVER_HDR,
-        IDC_SERVER_STATUS,
-        IDC_SERVER_URL_LABEL,
-        IDC_PAIR_DEVICE,
-        IDC_REFRESH_REMOTE,
-    ] {
+    for target_id in [IDC_PAIR_DEVICE, IDC_DISCONNECT_DEVICE] {
         let target = GetDlgItem(hwnd, target_id as i32);
         if target.0.is_null() {
             continue;

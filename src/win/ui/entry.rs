@@ -97,41 +97,10 @@ unsafe extern "system" fn wnd_proc(
             if st.is_null() {
                 return LRESULT(GetStockObject(WHITE_BRUSH).0 as isize);
             }
-            if id == IDC_REMOTE_FOLDER {
-                SetTextColor(hdc, COLORREF(C_LABEL));
-                return LRESULT((*st).br_path_box.0 as isize);
-            }
-            if id == IDC_SYNC_STATUS {
-                SetTextColor(
-                    hdc,
-                    COLORREF(if (*st).sync_footer_busy {
-                        C_LABEL
-                    } else {
-                        C_STATUS_MUTED
-                    }),
-                );
-                let br = if (*st).sync_footer_busy {
-                    (*st).br_footer_busy
-                } else {
-                    (*st).br_footer_idle
-                };
-                return LRESULT(br.0 as isize);
-            }
-            if id == IDC_SYNC_ETA {
-                SetTextColor(hdc, COLORREF(C_STATUS_MUTED));
-                let br = if (*st).sync_footer_busy {
-                    (*st).br_footer_busy
-                } else {
-                    (*st).br_footer_idle
-                };
-                return LRESULT(br.0 as isize);
-            }
             let text_clr = match id {
                 IDC_REPO | IDC_AUTHOR => C_BLUE,
-                IDC_SERVER_HDR | IDC_ACTIVITY_HDR | IDC_PAIR_API_LABEL => 0x00888888,
+                IDC_ACTIVITY_HDR => 0x00888888,
                 IDC_ACTIVITY_SUBHDR => 0x00999999,
-                IDC_SERVER_URL_LABEL => 0x00777777,
-                IDC_ORIGIN_LABEL | IDC_DEST_LABEL => 0x00555555,
                 _ => C_LABEL,
             };
             SetTextColor(hdc, COLORREF(text_clr));
@@ -233,9 +202,6 @@ unsafe extern "system" fn wnd_proc(
                 (*st).app.send(crate::app::AppCommand::Shutdown).ok();
                 tray::remove_tray_icon(hwnd);
                 let _ = DeleteObject((*st).br_win);
-                let _ = DeleteObject((*st).br_path_box);
-                let _ = DeleteObject((*st).br_footer_idle);
-                let _ = DeleteObject((*st).br_footer_busy);
                 let _ = DeleteObject((*st).br_input);
                 let _ = DeleteObject((*st).hfont);
                 let _ = DeleteObject((*st).hfont_hdr);

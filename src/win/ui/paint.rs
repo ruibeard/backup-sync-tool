@@ -127,16 +127,6 @@ unsafe fn fill_rect_color(hdc: HDC, rc: &RECT, color: u32) {
     let _ = DeleteObject(br);
 }
 
-unsafe fn frame_rect_color(hdc: HDC, rc: &RECT, color: u32) {
-    let hp = CreatePen(PS_SOLID, 1, COLORREF(color));
-    let op = SelectObject(hdc, hp);
-    let ob = SelectObject(hdc, GetStockObject(NULL_BRUSH));
-    let _ = Rectangle(hdc, rc.left, rc.top, rc.right, rc.bottom);
-    SelectObject(hdc, op);
-    SelectObject(hdc, ob);
-    let _ = DeleteObject(hp);
-}
-
 unsafe fn round_rect_color(hdc: HDC, rc: &RECT, color: u32, border: u32, radius: i32) {
     let br = CreateSolidBrush(COLORREF(color));
     let hp = CreatePen(PS_SOLID, 1, COLORREF(border));
@@ -153,96 +143,6 @@ unsafe fn draw_text_w(hdc: HDC, rc: &RECT, text: &str, flags: DRAW_TEXT_FORMAT) 
     let mut w: Vec<u16> = text.encode_utf16().collect();
     let mut tr = *rc;
     DrawTextW(hdc, &mut w, &mut tr, flags | DT_NOPREFIX);
-}
-
-unsafe fn draw_status_pill_row(
-    hdc: HDC,
-    sr: &RECT,
-    primary: &str,
-    subtitle: &str,
-    dot_color: u32,
-    syncing: bool,
-    hf_pill: HFONT,
-    hf_small: HFONT,
-) {
-    SetBkMode(hdc, TRANSPARENT);
-
-    let (pill_bg, pill_fg) = if syncing {
-        (C_PILL_SYNC_BG, C_PILL_SYNC_TXT)
-    } else if dot_color == C_GREEN {
-        (C_PILL_GREEN_BG, C_GREEN)
-    } else if dot_color == C_RED {
-        (0x00E6E6FF_u32, C_RED)
-    } else {
-        (0x00E6F0FF_u32, C_AMBER)
-    };
-
-    let of_pill = SelectObject(hdc, hf_pill);
-    let mut primary_w: Vec<u16> = primary.encode_utf16().collect();
-    let mut pill_text_rc = RECT::default();
-    DrawTextW(
-        hdc,
-        &mut primary_w,
-        &mut pill_text_rc,
-        DT_LEFT | DT_SINGLELINE | DT_CALCRECT,
-    );
-    let dot_size = 10i32;
-    let pill_w = dot_size + 6 + (pill_text_rc.right - pill_text_rc.left) + 16;
-    let pill_h = 24i32;
-    let pill = RECT {
-        left: sr.left,
-        top: sr.top + (sr.bottom - sr.top - pill_h) / 2,
-        right: sr.left + pill_w,
-        bottom: sr.top + (sr.bottom - sr.top + pill_h) / 2,
-    };
-    round_rect_color(hdc, &pill, pill_bg, pill_bg, pill_h / 2);
-
-    let dot_y = pill.top + (pill_h - dot_size) / 2;
-    let dot = RECT {
-        left: pill.left + 8,
-        top: dot_y,
-        right: pill.left + 8 + dot_size,
-        bottom: dot_y + dot_size,
-    };
-    let br_dot = CreateSolidBrush(COLORREF(dot_color));
-    let op_br = SelectObject(hdc, br_dot);
-    let _ = Ellipse(hdc, dot.left, dot.top, dot.right, dot.bottom);
-    SelectObject(hdc, op_br);
-    let _ = DeleteObject(br_dot);
-
-    SetTextColor(hdc, COLORREF(pill_fg));
-    let mut text_rc = RECT {
-        left: dot.right + 6,
-        top: pill.top,
-        right: pill.right - 4,
-        bottom: pill.bottom,
-    };
-    DrawTextW(
-        hdc,
-        &mut primary_w,
-        &mut text_rc,
-        DT_LEFT | DT_VCENTER | DT_SINGLELINE,
-    );
-    SelectObject(hdc, of_pill);
-
-    if !subtitle.is_empty() {
-        let of_s = SelectObject(hdc, hf_small);
-        SetTextColor(hdc, COLORREF(C_STATUS_MUTED));
-        let mut sub_rc = RECT {
-            left: sr.left,
-            top: sr.top,
-            right: sr.right,
-            bottom: sr.bottom,
-        };
-        let mut sub_w: Vec<u16> = subtitle.encode_utf16().collect();
-        DrawTextW(
-            hdc,
-            &mut sub_w,
-            &mut sub_rc,
-            DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
-        );
-        SelectObject(hdc, of_s);
-    }
 }
 
 unsafe fn draw_bridge_icon_badge(hdc: HDC, ico: &RECT, ok: bool, hf: HFONT) {
@@ -520,29 +420,6 @@ unsafe fn paint_bg(hwnd: HWND, hdc: HDC) {
         return;
     }
 
-    let accent_color = (*st).status_dot_color;
-    let status_text = (*st).status_strip_display.clone();
-    let status_subtitle = (*st).status_subtitle.clone();
-    let hf = (*st).hfont;
-    let hf_pill = (*st).hfont_b;
-    let hf_caption = (*st).hfont_small;
-
-    let sr = (*st).status_strip_rect;
-    if STATUS_ROW_H > 0 && sr.right > sr.left && sr.bottom > sr.top && !status_text.is_empty() {
-        let syncing = (*st).sync_status_state == UiSyncState::Checking as usize
-            || (*st).sync_status_state == UiSyncState::Syncing as usize;
-        draw_status_pill_row(
-            hdc,
-            &sr,
-            &status_text,
-            &status_subtitle,
-            accent_color,
-            syncing,
-            hf_pill,
-            hf_caption,
-        );
-    }
-
     let br = (*st).bridge_rect;
     if br.right > br.left && br.bottom > br.top {
         draw_sync_bridge(hdc, &br, &*st);
@@ -558,17 +435,6 @@ unsafe fn paint_bg(hwnd: HWND, hdc: HDC) {
         round_rect_color(hdc, &ar, C_INPUT_BG, C_PANEL_BORDER, 8);
     }
 
-    let fr = (*st).sync_footer_rect;
-    if fr.right > fr.left && fr.bottom > fr.top && (*st).sync_footer_busy {
-        if (*st).sync_footer_busy {
-            fill_rect_color(hdc, &fr, C_STATUS_BG);
-            frame_rect_color(hdc, &fr, C_FOOTER_BUSY_BORDER);
-        } else {
-            fill_rect_color(hdc, &fr, C_FOOTER_IDLE_BG);
-            frame_rect_color(hdc, &fr, C_FOOTER_IDLE_BORDER);
-        }
-    }
-
     let fp = (*st).footer_panel_rect;
     if fp.bottom > fp.top {
         let top_line = RECT {
@@ -579,8 +445,6 @@ unsafe fn paint_bg(hwnd: HWND, hdc: HDC) {
         };
         fill_rect_color(hdc, &top_line, C_DIVIDER);
     }
-
-    let _ = hf;
 }
 
 fn bridge_pc_path(st: &WndState) -> String {

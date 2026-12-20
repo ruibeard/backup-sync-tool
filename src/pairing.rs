@@ -44,6 +44,93 @@ pub struct PairStatusResponse {
     pub customer: Option<String>,
 }
 
+/// Validated credentials returned once on pairing approval.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApprovedPairing {
+    pub device_uuid: String,
+    pub device_token: String,
+    pub customer: String,
+}
+
+/// Shared classification of a `GET /api/pair/status/{token}` response.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PairPollOutcome {
+    Pending,
+    Approved(ApprovedPairing),
+    Failed {
+        message: String,
+        approval_received: bool,
+    },
+}
+
+/// Classify a pairing poll response consistently on Windows and macOS.
+pub fn classify_poll_status(status: PairStatusResponse) -> PairPollOutcome {
+    fn required(value: Option<String>, label: &str) -> Result<String, String> {
+        value
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+            .ok_or_else(|| format!("Pairing approved but no {label} was returned."))
+    }
+
+    match status.status.as_str() {
+        "approved" => {
+            let device_token = match required(status.device_token, "device token") {
+                Ok(v) => v,
+                Err(message) => {
+                    return PairPollOutcome::Failed {
+                        message,
+                        approval_received: true,
+                    };
+                }
+            };
+            let device_uuid = match required(status.device_uuid, "device UUID") {
+                Ok(v) => v,
+                Err(message) => {
+                    return PairPollOutcome::Failed {
+                        message,
+                        approval_received: true,
+                    };
+                }
+            };
+            let customer = match required(status.customer, "customer") {
+                Ok(v) => v,
+                Err(message) => {
+                    return PairPollOutcome::Failed {
+                        message,
+                        approval_received: true,
+                    };
+                }
+            };
+            PairPollOutcome::Approved(ApprovedPairing {
+                device_uuid,
+                device_token,
+                customer,
+            })
+        }
+        "rejected" => PairPollOutcome::Failed {
+            message: "Pairing was rejected.".into(),
+            approval_received: false,
+        },
+        "expired" => PairPollOutcome::Failed {
+            message: "Pairing code expired. Start pairing again.".into(),
+            approval_received: false,
+        },
+        "consumed" => PairPollOutcome::Failed {
+            message: "Pairing credentials were already collected. Start pairing again.".into(),
+            approval_received: true,
+        },
+        "failed" => PairPollOutcome::Failed {
+            message: "Pairing failed on the server. Start pairing again.".into(),
+            approval_received: false,
+        },
+        "pending" | "waiting" | "provisioning" => PairPollOutcome::Pending,
+        other => {
+            crate::logs::append(&format!("Pair poll status: {other}"));
+            PairPollOutcome::Pending
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PairingErrorKind {
     Cancelled,
@@ -98,36 +185,6 @@ impl fmt::Display for PairingError {
 }
 
 impl std::error::Error for PairingError {}
-
-/// Pairing start without cancellation (macOS host). Windows uses
-/// [`start_pairing_cancellable`].
-#[allow(clippy::too_many_arguments)]
-#[cfg_attr(windows, allow(dead_code))] // macOS shell only
-pub fn start_pairing_result(
-    api_base: &str,
-    machine_name: &str,
-    windows_user: &str,
-    app_version: &str,
-    detected_install_path: Option<String>,
-    detected_backup_path: Option<String>,
-    xd_license_number: Option<String>,
-    xd_customer_name: Option<String>,
-    suggested_customer: Option<String>,
-) -> Result<PairStartResponse, PairingError> {
-    let cancel = AtomicBool::new(false);
-    start_pairing_cancellable(
-        api_base,
-        machine_name,
-        windows_user,
-        app_version,
-        detected_install_path,
-        detected_backup_path,
-        xd_license_number,
-        xd_customer_name,
-        suggested_customer,
-        &cancel,
-    )
-}
 
 #[allow(clippy::too_many_arguments)]
 pub fn start_pairing_cancellable(
@@ -256,15 +313,6 @@ fn log_control_plane_mismatch(api_base: &str, start: &PairStartResponse) {
             "control_plane_url mismatch: configured={configured} echoed={echoed}"
         ));
     }
-}
-
-#[cfg_attr(windows, allow(dead_code))] // macOS shell only
-pub fn poll_pairing_result(
-    api_base: &str,
-    poll_token: &str,
-) -> Result<PairStatusResponse, PairingError> {
-    let cancel = AtomicBool::new(false);
-    poll_pairing_cancellable(api_base, poll_token, &cancel)
 }
 
 pub fn poll_pairing_cancellable(
@@ -448,5 +496,59 @@ mod tests {
             validate_start_response(&response).unwrap_err().kind,
             PairingErrorKind::InvalidResponse
         );
+    }
+
+    #[test]
+    fn classify_poll_status_validates_approval_and_terminal_states() {
+        let ok = classify_poll_status(PairStatusResponse {
+            status: "approved".into(),
+            device_token: Some("tok".into()),
+            device_uuid: Some("uuid-1".into()),
+            customer: Some("shop-1".into()),
+        });
+        assert_eq!(
+            ok,
+            PairPollOutcome::Approved(ApprovedPairing {
+                device_uuid: "uuid-1".into(),
+                device_token: "tok".into(),
+                customer: "shop-1".into(),
+            })
+        );
+
+        let missing = classify_poll_status(PairStatusResponse {
+            status: "approved".into(),
+            device_token: Some("tok".into()),
+            device_uuid: None,
+            customer: Some("shop-1".into()),
+        });
+        assert!(matches!(
+            missing,
+            PairPollOutcome::Failed {
+                approval_received: true,
+                ..
+            }
+        ));
+
+        let pending = classify_poll_status(PairStatusResponse {
+            status: "pending".into(),
+            device_token: None,
+            device_uuid: None,
+            customer: None,
+        });
+        assert_eq!(pending, PairPollOutcome::Pending);
+
+        let rejected = classify_poll_status(PairStatusResponse {
+            status: "rejected".into(),
+            device_token: None,
+            device_uuid: None,
+            customer: None,
+        });
+        assert!(matches!(
+            rejected,
+            PairPollOutcome::Failed {
+                approval_received: false,
+                ..
+            }
+        ));
     }
 }

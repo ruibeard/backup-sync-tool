@@ -45,7 +45,7 @@ fn row_from_log_message(message: &str, at: u64) -> Option<(Option<String>, Activ
             Some((
                 Some(key.clone()),
                 ActivityRow {
-                    label: dir.label(done, display_activity_name(path)),
+                    label: dir.label(done, crate::app::file_name(path)),
                     kind: if done {
                         ActivityKind::Done
                     } else {
@@ -65,7 +65,7 @@ fn row_from_log_message(message: &str, at: u64) -> Option<(Option<String>, Activ
             Some((
                 Some(key.clone()),
                 ActivityRow {
-                    label: format!("{} changed, will retry", display_activity_name(path)),
+                    label: format!("{} changed, will retry", crate::app::file_name(path)),
                     kind: ActivityKind::Syncing,
                     pct: None,
                     detail: None,
@@ -78,15 +78,10 @@ fn row_from_log_message(message: &str, at: u64) -> Option<(Option<String>, Activ
         }
         Activity::Failed { path, reason } => {
             let key = format!("file:{path}");
-            let name = display_activity_name(path);
             Some((
                 Some(key.clone()),
                 ActivityRow {
-                    label: if reason.is_empty() {
-                        format!("Could not sync {name}")
-                    } else {
-                        format!("Could not sync {name}: {reason}")
-                    },
+                    label: crate::app::failed_label(path, reason),
                     kind: ActivityKind::Error,
                     pct: None,
                     detail: None,

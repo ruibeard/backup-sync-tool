@@ -176,6 +176,21 @@ fn local_offset_secs() -> i64 {
     0
 }
 
+/// Basename of a relative sync path (handles both `/` and `\`).
+pub fn file_name(path: &str) -> &str {
+    path.rsplit(['/', '\\']).next().unwrap_or(path)
+}
+
+/// Human-readable error label for a failed file activity row.
+pub fn failed_label(path: &str, reason: &str) -> String {
+    let name = file_name(path);
+    if reason.is_empty() {
+        format!("Could not sync {name}")
+    } else {
+        format!("Could not sync {name}: {reason}")
+    }
+}
+
 /// "1,234 files · 2.3 GB" for the synced folder.
 pub fn folder_summary(files: u64, bytes: u64) -> String {
     let digits = files.to_string();

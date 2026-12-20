@@ -117,3 +117,21 @@ pub fn sync_from_config(cfg: &Config) -> Result<(), String> {
         uninstall()
     }
 }
+
+/// Sync LaunchAgent on startup only when out of date with config or exe path.
+pub fn ensure_synced_on_launch(cfg: &Config) {
+    let plist = plist_path();
+    let bin = installed_binary().display().to_string();
+    if cfg.start_with_windows {
+        let up_to_date = fs::read_to_string(&plist)
+            .map(|body| body.contains(&xml_escape(&bin)))
+            .unwrap_or(false);
+        if !up_to_date {
+            if let Err(err) = install() {
+                logs::append(&format!("LaunchAgent startup sync: {err}"));
+            }
+        }
+    } else if plist.is_file() {
+        let _ = uninstall();
+    }
+}

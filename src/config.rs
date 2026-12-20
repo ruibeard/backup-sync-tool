@@ -1,7 +1,7 @@
 //! Persistent desktop configuration.
 
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
 static CONFIG_SAVE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
@@ -50,6 +50,39 @@ pub fn is_paired(cfg: &Config) -> bool {
     !cfg.device_token_enc.trim().is_empty()
         && !cfg.device_uuid.trim().is_empty()
         && !cfg.customer.trim().is_empty()
+}
+
+pub fn watch_folder_is_valid(path: &str) -> bool {
+    let path = path.trim();
+    !path.is_empty() && Path::new(path).is_dir()
+}
+
+pub fn is_sync_configured(cfg: &Config) -> bool {
+    watch_folder_is_valid(&cfg.watch_folder) && is_paired(cfg)
+}
+
+pub fn approval_timestamp_now() -> String {
+    crate::app::unix_now().to_string()
+}
+
+pub fn disconnect_confirm_prompt(customer: &str) -> String {
+    let target = customer.trim();
+    if target.is_empty() {
+        "Stop syncing and disconnect this computer from the server?\n\nYour local files and server files will not be deleted. You will need to pair again to resume syncing.".to_string()
+    } else {
+        format!(
+            "Stop syncing and disconnect from \"{target}\"?\n\nYour local files and server files will not be deleted. You will need to pair again to resume syncing."
+        )
+    }
+}
+
+pub fn disconnect_status_message(customer: &str) -> String {
+    let target = customer.trim();
+    if target.is_empty() {
+        "Disconnected from server.".to_string()
+    } else {
+        format!("Disconnected from {target}.")
+    }
 }
 
 /// Old pairing (token present, but no device or customer): user must pair again.

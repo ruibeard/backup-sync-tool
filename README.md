@@ -1,40 +1,23 @@
 # Backup Sync Tool
 
-Native Windows and macOS clients for a small self-hosted Dropbox: live two-way folder sync with QR pairing, per-device credentials, revoke, and a Laravel admin shelf.
+Native Windows (7–11) and macOS (12+) clients for a self-hosted Dropbox / backup monitor (`box.rui.cam`): live two-way sync and upload-only XD backup folders, QR pairing, per-device tokens, server-side moves, and 30-day bucket version history.
 
-Laravel is the control and metadata plane (pairing, file revisions, 30-day history, browse/health). File bytes are stored whole, under their real name and path, in an S3-compatible object store (bucket versioning keeps history). Desktops hold no store keys: Laravel signs short-lived file URLs. The desktop never picks the storage vendor. Conflicts are last-writer-wins.
+Product & technical spec: [SPEC.md](SPEC.md).
 
-Technical contract: [SPEC.md](SPEC.md) (roadmap and status).
-
-## Operator smoke
-
-1. Set Laravel `APP_URL` to the public control-plane URL.
-2. Windows: `.\build-windows.ps1`, set **CONTROL PLANE URL** to that `APP_URL`, select the folder, pair, approve, confirm two-way sync.
-3. macOS: `./build-macos.sh`, set tray **Control plane URL…** to the same `APP_URL`, pair, approve, confirm sync.
-4. Confirm the Laravel shelf sees files; revoke a device and confirm it can no longer sync.
-5. A `control_plane_url mismatch` log means the desktop URL and Laravel `APP_URL` disagree.
-
-## Build
+## Build & release
 
 ```bash
-./build-macos.sh              # .app + launch
-./build-macos.sh --package    # updater archive
-./release.sh                  # bump + build Windows (remote) + Mac + tag + GitHub
+./build-macos.sh              # build, sign, copy to root, launch
+./release.sh                  # bump + build Windows (remote) + notarized Mac + GitHub Latest
 ```
 
 ```powershell
-.\build-windows.ps1
+.\build-windows.ps1           # Win7-audited build, copy to root + dist\windows\, launch
 .\build-windows.ps1 -NoLaunch
 ```
 
-Two-device sync test (needs `rclone`, `php`, `jq` and `../box-rui-cam`; no Docker):
+Two-device end-to-end sync test (needs `rclone`, `php`, `jq`, and `../box-rui-cam`):
 
 ```bash
 ./dev/e2e/two-device-sync.sh
 ```
-
-| Platform | UI | Protected secrets |
-| --- | --- | --- |
-| Windows 7–11 | Native Win32 tray app | Device token via DPAPI |
-| macOS | Native menu bar app / daemon | Device token via Keychain |
-

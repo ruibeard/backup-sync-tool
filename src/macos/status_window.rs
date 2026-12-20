@@ -371,17 +371,19 @@ fn rows_from(lines: &[(u64, String)]) -> Vec<Row> {
     for (at, line) in lines {
         use crate::app::Activity;
         let (kind, label, path) = match crate::app::parse_activity(line) {
-            Some(Activity::File { dir, done, path }) => {
-                (RowKind::File(dir, done), dir.label(done, file_name(path)), Some(path))
-            }
+            Some(Activity::File { dir, done, path }) => (
+                RowKind::File(dir, done),
+                dir.label(done, crate::app::file_name(path)),
+                Some(path),
+            ),
             Some(Activity::Waiting { dir, path }) => (
                 RowKind::File(dir, false),
-                format!("{} changed, will retry", file_name(path)),
+                format!("{} changed, will retry", crate::app::file_name(path)),
                 Some(path),
             ),
             Some(Activity::Failed { path, reason }) => (
                 RowKind::Error,
-                failed_label(file_name(path), reason),
+                crate::app::failed_label(path, reason),
                 Some(path),
             ),
             Some(Activity::Info(m)) => (RowKind::Info, m.to_string(), None),
@@ -401,18 +403,6 @@ fn rows_from(lines: &[(u64, String)]) -> Vec<Row> {
         });
     }
     rows
-}
-
-fn failed_label(name: &str, reason: &str) -> String {
-    if reason.is_empty() {
-        format!("Could not sync {name}")
-    } else {
-        format!("Could not sync {name}: {reason}")
-    }
-}
-
-fn file_name(path: &str) -> &str {
-    path.rsplit('/').next().unwrap_or(path)
 }
 
 /// Open the file of a row. If it is gone, open the nearest folder that exists.

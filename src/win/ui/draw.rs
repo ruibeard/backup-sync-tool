@@ -6,7 +6,6 @@ const BRIDGE_BTN_IDS: &[u16] = &[
     IDC_BROWSE_LOCAL,
     IDC_PAIR_DEVICE,
     IDC_DISCONNECT_DEVICE,
-    IDC_REFRESH_REMOTE,
 ];
 
 unsafe fn on_draw_item(lp: LPARAM) -> LRESULT {

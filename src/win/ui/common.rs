@@ -29,7 +29,7 @@ const FONT_BTN_SM_PX: i32 = 14;
 const FONT_LINK_PX: i32 = 13;
 const FONT_BRIDGE_CHECK_PX: i32 = 16;
 
-use crate::config::{self, Config};
+use crate::config::{is_paired, is_sync_configured, watch_folder_is_valid, Config};
 use crate::logs;
 use crate::win::tray;
 use qrcodegen::{QrCode, QrCodeEcc};
@@ -277,7 +277,6 @@ const C_GREY_HOV: u32 = 0x00F4F0EA;
 const C_GREY_TXT: u32 = C_LABEL;
 const C_GREY_BORDER: u32 = 0x00D6D0C8;
 const C_GREEN: u32 = 0x003F7A16; // connected
-const C_AMBER: u32 = 0x0000A5FF; // waiting / pending approval
 const C_RED: u32 = 0x000000CC; // not connected
 const C_DIVIDER: u32 = 0x00F0ECE6; // section separator line
 
@@ -285,28 +284,16 @@ const C_DIVIDER: u32 = 0x00F0ECE6; // section separator line
 const IDC_WATCH_FOLDER: u16 = 101;
 const IDC_BROWSE_LOCAL: u16 = 102;
 const IDC_OPEN_LOCAL_FOLDER: u16 = 124;
-const IDC_REMOTE_FOLDER: u16 = 106;
-const IDC_SERVER_STATUS: u16 = 123;
-const IDC_SYNC_STATUS: u16 = 117;
 const IDC_ACTIVITY_LIST: u16 = 114;
 const IDC_START_WINDOWS: u16 = 115;
 const IDC_AUTO_UPDATE: u16 = 119;
-const IDC_SYNC_PROGRESS: u16 = 118;
 const IDC_REPO: u16 = 120;
 const IDC_UPDATE_LINK: u16 = 122;
-const IDC_SERVER_HDR: u16 = 207;
 const IDC_GITHUB: u16 = 211;
 const IDC_AUTHOR: u16 = 212;
-const IDC_ORIGIN_LABEL: u16 = 213;
-const IDC_DEST_LABEL: u16 = 214;
 const IDC_ACTIVITY_HDR: u16 = 215;
 const IDC_ACTIVITY_SUBHDR: u16 = 216;
 const IDC_PAIR_DEVICE: u16 = 217;
-const IDC_SERVER_URL_LABEL: u16 = 218;
-const IDC_SYNC_ETA: u16 = 219;
-const IDC_REFRESH_REMOTE: u16 = 221;
-const IDC_PAIR_API_BASE: u16 = 222;
-const IDC_PAIR_API_LABEL: u16 = 223;
 const IDC_DISCONNECT_DEVICE: u16 = 224;
 
 const WM_APP_LOG: u32 = WM_APP + 10;
@@ -382,7 +369,6 @@ const BRIDGE_PATH_H: i32 = 18;
 const BRIDGE_CONTENT_H: i32 =
     BRIDGE_HEADER_H + BRIDGE_DIVIDER_VPAD + BRIDGE_BTN_H + BRIDGE_DIVIDER_VPAD + 1;
 const BRIDGE_H: i32 = BRIDGE_PAD_Y + BRIDGE_CONTENT_H + BRIDGE_PAD_Y;
-const STATUS_ROW_H: i32 = 0;
 
 struct BridgeLayout {
     height: i32,
@@ -499,16 +485,9 @@ fn bridge_layout_at(top: i32, inner_w: i32) -> BridgeLayout {
 
 const C_BRIDGE_ICO_BG: u32 = 0x00FBF3EE; // #eef3fb
 const C_BRIDGE_ICO_BORDER: u32 = 0x00F0DCD0; // #d0dcf0
-const C_PILL_GREEN_BG: u32 = 0x00E9F5E8; // #e8f5e9
-const C_PILL_SYNC_BG: u32 = 0x00FDF2E3; // #e3f2fd
 const C_PILL_SYNC_TXT: u32 = 0x00C06515; // #1565c0
-const SYNC_FOOTER_H: i32 = 44;
 const C_STATUS_BG: u32 = 0x00FFFFFF;
-const C_DEST_PATH_BG: u32 = C_FOOTER_IDLE_BG;
 const C_PANEL_BORDER: u32 = 0x00CCCCCC;
-const C_FOOTER_IDLE_BG: u32 = 0x00FAFAFA;
-const C_FOOTER_IDLE_BORDER: u32 = 0x00E0E0E0;
-const C_FOOTER_BUSY_BORDER: u32 = 0x00F5D9C5;
 const C_STATUS_MUTED: u32 = 0x008B7464;
 const C_BRIDGE_CONN_OK: u32 = C_GREEN;
 const C_BRIDGE_CONN_FAIL: u32 = C_RED;
@@ -583,11 +562,6 @@ struct WndState {
     detected_customer: Option<String>,
     server_tooltip: HWND,
     server_tooltip_text: Vec<u16>,
-    status_dot_color: u32,
-    server_status_rect: RECT,
-    status_strip_rect: RECT,
-    status_strip_display: String,
-    status_subtitle: String,
     bridge_rect: RECT,
     bridge_progress_rect: RECT,
     bridge_sync_head: String,
@@ -599,9 +573,6 @@ struct WndState {
     bridge_icon_cloud: HBITMAP,
     inner_w: i32,
     activity_list_rect: RECT,
-    dest_path_rect: RECT,
-    sync_footer_rect: RECT,
-    sync_footer_busy: bool,
     hfont: HFONT,
     hfont_hdr: HFONT,
     hfont_b: HFONT,
@@ -615,20 +586,15 @@ struct WndState {
     hfont_bridge_check: HFONT,
     hfont_link: HFONT,
     br_win: HBRUSH,
-    br_path_box: HBRUSH,
-    br_footer_idle: HBRUSH,
-    br_footer_busy: HBRUSH,
     br_input: HBRUSH,
     focused_edit: u16,
     /// Layout: y-position where the activity listbox starts
     activity_list_top: i32,
     /// Layout: default activity listbox height
     activity_list_h: i32,
-    /// Layout: gap from bottom of listbox to sync status row
+    /// Layout: gap from bottom of listbox to footer
     post_list_gap: i32,
-    /// Layout: height of sync status row
-    sync_row_h: i32,
-    /// Layout: the SECT gap after sync row
+    /// Layout: extra gap before footer
     post_sync_sect: i32,
     /// Layout: height of bottom bar area (row_h + M)
     bottom_bar_h: i32,
@@ -644,10 +610,6 @@ struct WndState {
     last_event_id: u64,
     activity_rows: Vec<ActivityRow>,
     activity_show_empty: bool,
-}
-
-fn is_paired(cfg: &Config) -> bool {
-    config::is_paired(cfg)
 }
 
 fn bridge_show_sync_band(st: &WndState) -> bool {

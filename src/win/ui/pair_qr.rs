@@ -370,10 +370,6 @@ unsafe fn pair_qr_change_server(hwnd: HWND) {
             .app
             .send(crate::app::AppCommand::SetPairApiBase(normalized.clone()))
             .ok();
-        let _ = SetWindowTextW(
-            GetDlgItem(parent, IDC_PAIR_API_BASE as i32),
-            &hstring(&normalized),
-        );
         if let Err(err) = crate::config::save(&parent_state.config) {
             let _ = SetWindowTextW(
                 GetDlgItem(hwnd, IDC_PAIR_QR_STATUS as i32),

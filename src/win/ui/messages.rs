@@ -47,8 +47,7 @@ unsafe fn on_app_snapshot(hwnd: HWND, lp: LPARAM) -> LRESULT {
         let _ = KillTimer(hwnd, IDT_SYNC_ANIM);
         set_tray_idle(hwnd);
     }
-    set_status_strip_connection(hwnd);
-    update_sync_footer(hwnd, state as usize, new_activity.1);
+    update_bridge_display(hwnd);
     let _ = InvalidateRect(hwnd, Some(&stmut(hwnd).bridge_progress_rect), TRUE);
     // The folder size sits under the folder path.
     let _ = InvalidateRect(hwnd, Some(&stmut(hwnd).bridge_rect), TRUE);
@@ -117,7 +116,6 @@ unsafe fn on_timer(hwnd: HWND, wp: WPARAM) -> LRESULT {
         };
         tray::set_tray_icon_and_tip(hwnd, hicon, &tip);
     }
-    let _ = InvalidateRect(hwnd, Some(&st.sync_footer_rect), TRUE);
     let _ = InvalidateRect(hwnd, Some(&st.bridge_rect), TRUE);
     let _ = InvalidateRect(hwnd, Some(&st.bridge_progress_rect), TRUE);
     let _ = InvalidateRect(hwnd, Some(&st.activity_list_rect), TRUE);
@@ -133,14 +131,11 @@ unsafe fn on_app_connected(hwnd: HWND, wp: WPARAM) -> LRESULT {
     let st = stmut(hwnd);
     st.connected = connected;
     if st.auth_failure_notified {
-        set_status_dot_color(hwnd, C_RED);
-        set_status_strip_text(hwnd, "Reconnect required");
         restore_pair_idle_controls(hwnd);
-        invalidate_bridge(hwnd);
+        update_bridge_display(hwnd);
         return LRESULT(0);
     }
-    update_status_strip_from_connection(hwnd);
-    invalidate_bridge(hwnd);
+    update_bridge_display(hwnd);
     LRESULT(0)
 }
 
@@ -160,8 +155,6 @@ unsafe fn on_app_auth_failed(hwnd: HWND) -> LRESULT {
     restore_pair_idle_controls(hwnd);
     notify_user_status(
         hwnd,
-        "Reconnect required",
-        C_RED,
         "Device credentials are invalid or revoked. Use Reconnect to pair again.",
     );
     let _ = SetForegroundWindow(hwnd);
@@ -186,7 +179,7 @@ unsafe fn on_app_pair_result(hwnd: HWND, wp: WPARAM, lp: LPARAM) -> LRESULT {
                 .app
                 .send(crate::app::AppCommand::CancelPairing)
                 .ok();
-            restore_server_status_after_pair_cancel(hwnd);
+            update_bridge_display(hwnd);
             return LRESULT(0);
         }
         if err.approval_received && is_paired(&stmut(hwnd).config) {
@@ -196,7 +189,6 @@ unsafe fn on_app_pair_result(hwnd: HWND, wp: WPARAM, lp: LPARAM) -> LRESULT {
             ));
             return on_app_auth_failed(hwnd);
         }
-        set_status_strip_text(hwnd, "Pair failed");
         stmut(hwnd)
             .app
             .send(crate::app::AppCommand::PairFailed {
@@ -204,7 +196,7 @@ unsafe fn on_app_pair_result(hwnd: HWND, wp: WPARAM, lp: LPARAM) -> LRESULT {
                 retryable: true,
             })
             .ok();
-        notify_user_status(hwnd, "Pair failed", C_RED, &err.message);
+        notify_user_status(hwnd, &err.message);
         let _ = SetForegroundWindow(hwnd);
         return LRESULT(0);
     }
@@ -232,8 +224,6 @@ unsafe fn on_app_pair_result(hwnd: HWND, wp: WPARAM, lp: LPARAM) -> LRESULT {
     if !ensure_or_prompt_watch_folder(hwnd) {
         notify_user_status(
             hwnd,
-            "Backup folder required",
-            C_AMBER,
             "Pairing was not saved. Choose a backup folder on this PC, then pair again.",
         );
         apply_server_readonly(hwnd);
@@ -245,7 +235,7 @@ unsafe fn on_app_pair_result(hwnd: HWND, wp: WPARAM, lp: LPARAM) -> LRESULT {
 
     candidate_config.device_uuid = pair.device_uuid.clone();
     candidate_config.customer = pair.customer.clone();
-    candidate_config.server_approved_at = Some(approval_timestamp_now());
+    candidate_config.server_approved_at = Some(crate::config::approval_timestamp_now());
 
     let candidate_config = match crate::config::save_pairing_candidate(candidate_config, &pair.device_token) {
         Ok(config) => config,
@@ -254,7 +244,7 @@ unsafe fn on_app_pair_result(hwnd: HWND, wp: WPARAM, lp: LPARAM) -> LRESULT {
             if prior_was_paired {
                 return on_app_auth_failed(hwnd);
             }
-            notify_user_status(hwnd, "Save failed", C_RED, &e);
+            notify_user_status(hwnd, &e);
             return LRESULT(0);
         }
     };
@@ -263,18 +253,6 @@ unsafe fn on_app_pair_result(hwnd: HWND, wp: WPARAM, lp: LPARAM) -> LRESULT {
         st.config = candidate_config;
         st.remote_folder_from_xd = false;
         st.auth_failure_notified = false;
-        let _ = SetWindowTextW(
-            GetDlgItem(hwnd, IDC_REMOTE_FOLDER as i32),
-            &hstring(&pair.customer),
-        );
-        let _ = SetWindowTextW(
-            GetDlgItem(hwnd, IDC_SERVER_URL_LABEL as i32),
-            &hstring(&server_display_text(&st.config)),
-        );
-        let _ = SetWindowTextW(
-            GetDlgItem(hwnd, IDC_DEST_LABEL as i32),
-            &hstring("Server destination"),
-        );
     }
     apply_activity_log(
         hwnd,
@@ -286,7 +264,7 @@ unsafe fn on_app_pair_result(hwnd: HWND, wp: WPARAM, lp: LPARAM) -> LRESULT {
         Err(err) => {
             let msg =
                 format!("Paired but sync did not start: {err}. Set the backup folder on this PC.");
-            notify_user_status(hwnd, "Sync not started", C_AMBER, &msg);
+            notify_user_status(hwnd, &msg);
             apply_server_readonly(hwnd);
             start_connection_check(hwnd);
             let _ = SetForegroundWindow(hwnd);
@@ -298,7 +276,7 @@ unsafe fn on_app_pair_result(hwnd: HWND, wp: WPARAM, lp: LPARAM) -> LRESULT {
         st.sync_status_state = UiSyncState::Checking as usize;
         st.sync_status_text = "Checking...".to_string();
     }
-    set_status_strip_connection(hwnd);
+    update_bridge_display(hwnd);
     layout_main(hwnd);
     invalidate_bridge(hwnd);
     apply_server_readonly(hwnd);
@@ -319,7 +297,7 @@ unsafe fn cancel_pairing_from_popup(parent: HWND) {
     if let Some(cancel) = &(*parent_state).pair_cancel {
         cancel.store(true, Ordering::Relaxed);
         restore_pair_idle_controls(parent);
-        restore_server_status_after_pair_cancel(parent);
+        update_bridge_display(parent);
     }
 }
 
@@ -370,11 +348,6 @@ unsafe fn on_app_remote_folder(hwnd: HWND, lp: LPARAM) -> LRESULT {
     let st = stmut(hwnd);
     st.detected_customer = non_empty(detected.customer.clone());
     st.remote_folder_from_xd = true;
-    let display = st.detected_customer.clone().unwrap_or(detected.folder.clone());
-    let _ = SetWindowTextW(
-        GetDlgItem(hwnd, IDC_REMOTE_FOLDER as i32),
-        &hstring(&display),
-    );
     invalidate_bridge(hwnd);
     update_server_tooltip(hwnd);
     LRESULT(0)

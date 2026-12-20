@@ -5,12 +5,11 @@ use crate::app::{
 };
 use crate::config::{self, Config};
 use crate::logs;
-use crate::pairing::{self, PairStatusResponse};
+use crate::pairing::{self, ApprovedPairing};
 use crate::sync::SyncEngine;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 pub struct SyncHost {
     pub config: Config,
@@ -24,7 +23,7 @@ impl SyncHost {
         let config = config::load();
         #[cfg(target_os = "macos")]
         crate::secret::purge_stale_keychain_handles(&[&config.device_token_enc]);
-        let configured = is_sync_configured(&config);
+        let configured = config::is_sync_configured(&config);
         let initial = AppSnapshot {
             connection: if configured {
                 ConnectionState::Connected
@@ -68,7 +67,7 @@ impl SyncHost {
     }
 
     pub fn is_configured(&self) -> bool {
-        is_sync_configured(&self.config)
+        config::is_sync_configured(&self.config)
     }
 
     pub fn auth_failed(&self) -> bool {
@@ -121,11 +120,7 @@ impl SyncHost {
         config::clear_pairing(&mut self.config)?;
         self.reconnect_required.store(false, Ordering::Relaxed);
         let _ = self.app.send(AppCommand::Disconnected);
-        let msg = if previous.trim().is_empty() {
-            "Disconnected from server.".to_string()
-        } else {
-            format!("Disconnected from {previous}.")
-        };
+        let msg = config::disconnect_status_message(&previous);
         logs::append(&msg);
         let _ = self.app.send(AppCommand::Activity(format!("! {msg}")));
         Ok(previous)
@@ -160,7 +155,7 @@ impl SyncHost {
             return Ok(());
         }
         let _ = self.app.send(AppCommand::EngineStarting);
-        if !watch_folder_is_valid(&self.config.watch_folder) {
+        if !config::watch_folder_is_valid(&self.config.watch_folder) {
             let error = "Sync not started: choose a valid watch folder.".to_string();
             let _ = self.app.send(AppCommand::EngineFailed(error.clone()));
             return Err(error);
@@ -185,8 +180,11 @@ impl SyncHost {
     }
 
     /// POST `/pair/start`.
-    pub fn pair_start_request(&self) -> Result<pairing::PairStartResponse, String> {
-        if !watch_folder_is_valid(&self.config.watch_folder) {
+    pub fn pair_start_request(
+        &self,
+        cancel: &AtomicBool,
+    ) -> Result<pairing::PairStartResponse, String> {
+        if !config::watch_folder_is_valid(&self.config.watch_folder) {
             return Err("Set a valid watch folder before pairing.".into());
         }
         let api_base = self.config.pair_api_base.clone();
@@ -199,7 +197,7 @@ impl SyncHost {
             suggested_customer.as_deref().unwrap_or("none")
         ));
         let _ = self.app.send(AppCommand::Connect);
-        let result = pairing::start_pairing_result(
+        let result = pairing::start_pairing_cancellable(
             &api_base,
             &machine_name,
             &user_name,
@@ -209,6 +207,7 @@ impl SyncHost {
             None,
             None,
             suggested_customer,
+            cancel,
         )
         .map_err(|error| error.to_string());
         match &result {
@@ -231,56 +230,26 @@ impl SyncHost {
     }
 
     /// Persist the approval and start the in-process sync engine.
-    pub fn pair_apply_and_sync(&mut self, status: PairStatusResponse) -> Result<(), String> {
+    pub fn pair_apply_and_sync(&mut self, approved: ApprovedPairing) -> Result<(), String> {
         let _ = self.app.send(AppCommand::PairApproved);
         self.stop_sync();
-        self.apply_pair_approval(status)?;
+        self.apply_pair_approval(approved)?;
         self.restart_sync()?;
         logs::append("Pairing complete; file sync started.");
         Ok(())
     }
 
-    fn apply_pair_approval(&mut self, status: PairStatusResponse) -> Result<(), String> {
-        let device_token = required_field(status.device_token, "device token")?;
-        let device_uuid = required_field(status.device_uuid, "device UUID")?;
-        let customer = required_field(status.customer, "customer")?;
-
+    fn apply_pair_approval(&mut self, approved: ApprovedPairing) -> Result<(), String> {
         let mut candidate = self.config.clone();
-        candidate.device_uuid = device_uuid;
-        candidate.customer = customer;
-        candidate.server_approved_at = Some(approval_timestamp_now());
-        candidate = config::save_pairing_candidate(candidate, &device_token)?;
+        candidate.device_uuid = approved.device_uuid;
+        candidate.customer = approved.customer;
+        candidate.server_approved_at = Some(config::approval_timestamp_now());
+        candidate = config::save_pairing_candidate(candidate, &approved.device_token)?;
         self.config = candidate;
         self.engine = None;
         self.reconnect_required.store(false, Ordering::Relaxed);
         Ok(())
     }
-}
-
-fn is_sync_configured(config: &Config) -> bool {
-    watch_folder_is_valid(&config.watch_folder) && config::is_paired(config)
-}
-
-fn watch_folder_is_valid(path: &str) -> bool {
-    let path = path.trim();
-    !path.is_empty() && Path::new(path).is_dir()
-}
-
-fn required_field(value: Option<String>, label: &str) -> Result<String, String> {
-    let value = value.unwrap_or_default();
-    if value.trim().is_empty() {
-        Err(format!("Pairing approved without {label}."))
-    } else {
-        Ok(value)
-    }
-}
-
-fn approval_timestamp_now() -> String {
-    let seconds = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs();
-    seconds.to_string()
 }
 
 fn host_machine_name() -> String {

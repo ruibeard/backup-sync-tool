@@ -31,11 +31,6 @@ unsafe fn on_command(hwnd: HWND, wp: WPARAM) -> LRESULT {
         return LRESULT(0);
     }
 
-    if notif == EN_KILLFOCUS as u16 && id == IDC_PAIR_API_BASE {
-        persist_pair_api_base_on_blur(hwnd);
-        return LRESULT(0);
-    }
-
     match id {
         x if x == tray::ID_TRAY_OPEN as u16 => {
             let _ = ShowWindow(hwnd, SW_SHOW);
@@ -70,13 +65,7 @@ unsafe fn do_disconnect_device(hwnd: HWND) {
     if !paired {
         return;
     }
-    let prompt = if customer.trim().is_empty() {
-        "Stop syncing and disconnect this computer from the server?\n\nYour local files and server files will not be deleted. You will need to pair again to resume syncing.".to_string()
-    } else {
-        format!(
-            "Stop syncing and disconnect from \"{customer}\"?\n\nYour local files and server files will not be deleted. You will need to pair again to resume syncing."
-        )
-    };
+    let prompt = crate::config::disconnect_confirm_prompt(&customer);
     if MessageBoxW(
         hwnd,
         &hstring(&prompt),
@@ -104,7 +93,7 @@ unsafe fn do_disconnect_device(hwnd: HWND) {
             engine.stop();
         }
         if let Err(err) = crate::config::clear_pairing(&mut st.config) {
-            notify_user_status(hwnd, "Disconnect failed", C_RED, &err);
+            notify_user_status(hwnd, &err);
             return;
         }
         st.connected = false;
@@ -121,25 +110,12 @@ unsafe fn do_disconnect_device(hwnd: HWND) {
         st.config.watch_folder.clone()
     };
 
-    let _ = SetWindowTextW(
-        GetDlgItem(hwnd, IDC_REMOTE_FOLDER as i32),
-        &hstring("Waiting for pairing approval"),
-    );
-    let _ = SetWindowTextW(
-        GetDlgItem(hwnd, IDC_SERVER_URL_LABEL as i32),
-        &hstring(&server_display_text(&stmut(hwnd).config)),
-    );
     apply_pairing_folder_hint(hwnd, &watch_folder);
     set_tray_idle(hwnd);
     restore_pair_idle_controls(hwnd);
     apply_server_readonly(hwnd);
-    set_status_strip_connection(hwnd);
-    let msg = if customer.trim().is_empty() {
-        "Disconnected from server.".to_string()
-    } else {
-        format!("Disconnected from {customer}.")
-    };
-    notify_user(hwnd, &msg);
+    update_bridge_display(hwnd);
+    notify_user(hwnd, &crate::config::disconnect_status_message(&customer));
 }
 
 unsafe fn apply_pairing_folder_hint(hwnd: HWND, watch_folder: &str) {
@@ -148,16 +124,16 @@ unsafe fn apply_pairing_folder_hint(hwnd: HWND, watch_folder: &str) {
     }
 
     let use_xd = crate::win::xd::is_xd_default_watch_folder(watch_folder);
-    let (folder, customer, from_xd) = if use_xd {
+    let (customer, from_xd) = if use_xd {
         if let Some(detected) = crate::win::xd::detect_customer_hint() {
-            (detected.folder, non_empty(detected.customer), true)
-        } else if let Some(hint) = crate::win::xd::build_host_folder_hint(watch_folder) {
-            (hint, None, false)
+            (non_empty(detected.customer), true)
+        } else if crate::win::xd::build_host_folder_hint(watch_folder).is_some() {
+            (None, false)
         } else {
             return;
         }
-    } else if let Some(hint) = crate::win::xd::build_host_folder_hint(watch_folder) {
-        (hint, None, false)
+    } else if crate::win::xd::build_host_folder_hint(watch_folder).is_some() {
+        (None, false)
     } else {
         return;
     };
@@ -165,14 +141,6 @@ unsafe fn apply_pairing_folder_hint(hwnd: HWND, watch_folder: &str) {
     let st = stmut(hwnd);
     st.detected_customer = customer;
     st.remote_folder_from_xd = from_xd;
-    let display = st
-        .detected_customer
-        .clone()
-        .unwrap_or(folder);
-    let _ = SetWindowTextW(
-        GetDlgItem(hwnd, IDC_REMOTE_FOLDER as i32),
-        &hstring(&display),
-    );
     invalidate_bridge(hwnd);
     update_server_tooltip(hwnd);
 }
@@ -235,7 +203,7 @@ unsafe fn browse_local(hwnd: HWND, persist_after_select: bool) -> bool {
                 if is_paired(&stmut(hwnd).config) {
                     persist_settings(hwnd, true);
                 } else if let Err(err) = crate::config::save(&stmut(hwnd).config) {
-                    notify_user_status(hwnd, "Save failed", C_RED, &format!("Save error: {err}"));
+                    notify_user_status(hwnd, &format!("Save error: {err}"));
                 } else {
                     notify_user(hwnd, "Backup folder selected.");
                 }
@@ -286,22 +254,13 @@ unsafe fn do_pair_device(hwnd: HWND) {
         match crate::config::normalize_pair_api_base(&st.config.pair_api_base) {
             Ok(normalized) => {
                 st.config.pair_api_base = normalized;
-                let _ = SetWindowTextW(
-                    GetDlgItem(hwnd, IDC_PAIR_API_BASE as i32),
-                    &hstring(&st.config.pair_api_base),
-                );
                 if let Err(e) = crate::config::save(&st.config) {
-                    notify_user_status(
-                        hwnd,
-                        "Could not save control plane URL",
-                        C_RED,
-                        &format!("{e}"),
-                    );
+                    notify_user_status(hwnd, &format!("Could not save control plane URL: {e}"));
                     return;
                 }
             }
             Err(err) => {
-                notify_user_status(hwnd, "Control plane URL", C_AMBER, &err);
+                notify_user_status(hwnd, &err);
                 return;
             }
         }
@@ -310,8 +269,6 @@ unsafe fn do_pair_device(hwnd: HWND) {
         update_pair_button_enabled(hwnd);
         notify_user_status(
             hwnd,
-            "Backup folder required",
-            C_AMBER,
             "Choose a valid backup folder on this PC before connecting the server.",
         );
         let _ = SetForegroundWindow(hwnd);
@@ -335,14 +292,9 @@ unsafe fn do_pair_device(hwnd: HWND) {
             (!folder.is_empty()).then(|| d.folder.clone())
         })
         .or_else(|| crate::win::xd::build_host_folder_hint(&watch_folder));
-    if let Some(folder) = detected_folder.as_ref() {
+    if detected_folder.is_some() {
         st.remote_folder_from_xd = xd.is_some();
         st.detected_customer = xd.as_ref().and_then(|d| non_empty(d.customer.clone()));
-        let display = st.detected_customer.clone().unwrap_or_else(|| folder.clone());
-        let _ = SetWindowTextW(
-            GetDlgItem(hwnd, IDC_REMOTE_FOLDER as i32),
-            &hstring(&display),
-        );
         invalidate_bridge(hwnd);
         update_server_tooltip(hwnd);
     }
@@ -355,8 +307,7 @@ unsafe fn do_pair_device(hwnd: HWND) {
     let _ = ShowWindow(GetDlgItem(hwnd, IDC_PAIR_DEVICE as i32), SW_HIDE);
     let _ = ShowWindow(GetDlgItem(hwnd, IDC_DISCONNECT_DEVICE as i32), SW_HIDE);
     show_pair_qr_window(hwnd);
-    set_status_dot_color(hwnd, C_AMBER);
-    set_status_strip_text(hwnd, &format!("Pairing \u{00B7} {api_base}"));
+    update_bridge_display(hwnd);
     logs::append(&format!("Pairing with control plane: {api_base}"));
 
     std::thread::spawn(move || {
@@ -416,45 +367,25 @@ unsafe fn do_pair_device(hwnd: HWND) {
                     ) {
                         Ok(status) => {
                             poll_error_logged = false;
-                            match status.status.as_str() {
-                            "approved" => {
-                                approval_received = true;
-                                let device_token =
-                                    match required_pair_field(status.device_token, "device token") {
-                                        Ok(value) => value,
-                                        Err(err) => break Err(err),
-                                    };
-                                let device_uuid = match required_pair_field(
-                                    status.device_uuid,
-                                    "device UUID",
-                                ) {
-                                    Ok(value) => value,
-                                    Err(err) => break Err(err),
-                                };
-                                let customer = match required_pair_field(
-                                    status.customer,
-                                    "customer",
-                                ) {
-                                    Ok(value) => value,
-                                    Err(err) => break Err(err),
-                                };
-                                let pair = PairResult {
-                                    pair_id,
-                                    device_uuid,
-                                    device_token,
-                                    customer,
-                                };
-                                break Ok(pair);
+                            match crate::pairing::classify_poll_status(status) {
+                                crate::pairing::PairPollOutcome::Approved(approved) => {
+                                    approval_received = true;
+                                    break Ok(PairResult {
+                                        pair_id,
+                                        device_uuid: approved.device_uuid,
+                                        device_token: approved.device_token,
+                                        customer: approved.customer,
+                                    });
+                                }
+                                crate::pairing::PairPollOutcome::Failed {
+                                    message,
+                                    approval_received: got_approval,
+                                } => {
+                                    approval_received = got_approval;
+                                    break Err(message);
+                                }
+                                crate::pairing::PairPollOutcome::Pending => {}
                             }
-                            "rejected" => break Err("Pairing was rejected.".to_string()),
-                            "expired" => break Err("Pairing request expired. Start pairing again.".to_string()),
-                            "consumed" => {
-                                approval_received = true;
-                                break Err("Pairing payload was already consumed. Start pairing again.".to_string());
-                            }
-                            "failed" => break Err("Pairing was approved but the server payload is missing. Start pairing again.".to_string()),
-                            _ => {}
-                        }
                         }
                         Err(err) if err.kind == crate::pairing::PairingErrorKind::Cancelled => {
                             break Err(String::new());
@@ -500,51 +431,6 @@ unsafe fn do_pair_device(hwnd: HWND) {
     });
 }
 
-unsafe fn persist_pair_api_base_on_blur(hwnd: HWND) {
-    let raw = gettext(hwnd, IDC_PAIR_API_BASE);
-    let st = stmut(hwnd);
-    if raw.trim().is_empty() {
-        let _ = SetWindowTextW(
-            GetDlgItem(hwnd, IDC_PAIR_API_BASE as i32),
-            &hstring(&st.config.pair_api_base),
-        );
-        return;
-    }
-    match crate::config::normalize_pair_api_base(&raw) {
-        Ok(normalized) => {
-            let changed = normalized != st.config.pair_api_base;
-            st.config.pair_api_base = normalized;
-            let _ = SetWindowTextW(
-                GetDlgItem(hwnd, IDC_PAIR_API_BASE as i32),
-                &hstring(&st.config.pair_api_base),
-            );
-            if !changed {
-                return;
-            }
-            if let Err(e) = crate::config::save(&st.config) {
-                notify_user_status(
-                    hwnd,
-                    "Control plane",
-                    C_RED,
-                    &format!("Could not save Control plane URL: {e}"),
-                );
-            } else {
-                logs::append(&format!(
-                    "Control plane URL set: {}",
-                    st.config.pair_api_base
-                ));
-            }
-        }
-        Err(err) => {
-            let _ = SetWindowTextW(
-                GetDlgItem(hwnd, IDC_PAIR_API_BASE as i32),
-                &hstring(&st.config.pair_api_base),
-            );
-            notify_user_status(hwnd, "Control plane", C_RED, &err);
-        }
-    }
-}
-
 unsafe fn persist_settings_on_toggle(hwnd: HWND, id: u16) {
     let st = stmut(hwnd);
     let prev_start = st.config.start_with_windows;
@@ -556,13 +442,13 @@ unsafe fn persist_settings_on_toggle(hwnd: HWND, id: u16) {
     if id == IDC_AUTO_UPDATE && st.config.auto_update == prev_auto_update {
         return;
     }
-    if id == IDC_AUTO_UPDATE {
-        if let Err(e) = crate::config::save(&st.config) {
-            notify_user_status(hwnd, "Save failed", C_RED, &format!("Save error: {e}"));
-        }
+    if let Err(e) = crate::config::save(&st.config) {
+        notify_user_status(hwnd, &format!("Save error: {e}"));
         return;
     }
-    persist_settings(hwnd, false);
+    if id == IDC_START_WINDOWS {
+        apply_startup(&st.config);
+    }
 }
 
 unsafe fn persist_settings(hwnd: HWND, notify_ok: bool) {
@@ -573,7 +459,7 @@ unsafe fn persist_settings(hwnd: HWND, notify_ok: bool) {
         return;
     }
     if let Err(e) = crate::config::save(&st.config) {
-        notify_user_status(hwnd, "Save failed", C_RED, &format!("Save error: {e}"));
+        notify_user_status(hwnd, &format!("Save error: {e}"));
         return;
     }
     apply_startup(&st.config);
@@ -586,12 +472,12 @@ unsafe fn persist_settings(hwnd: HWND, notify_ok: bool) {
         Ok(()) => {
             let st = stmut(hwnd);
             st.sync_status_state = UiSyncState::Checking as usize;
-            set_status_strip_connection(hwnd);
+            update_bridge_display(hwnd);
             if notify_ok {
                 notify_user(hwnd, "Settings saved. Sync started.");
             }
         }
-        Err(e) => notify_user_status(hwnd, "Sync error", C_RED, &e),
+        Err(e) => notify_user_status(hwnd, &e),
     }
 }
 
@@ -685,8 +571,7 @@ fn client_inner_w(hwnd: HWND) -> i32 {
 
 fn required_client_height(st: &WndState) -> i32 {
     let bridge_h = bridge_section_total_h(st);
-    let activity_h =
-        HDR_H + PAD + MIN_ACTIVITY_LIST_H + st.post_list_gap + st.sync_row_h + st.post_sync_sect;
+    let activity_h = HDR_H + PAD + MIN_ACTIVITY_LIST_H + st.post_list_gap + st.post_sync_sect;
     CONTENT_TOP_PAD + bridge_h + activity_h + st.bottom_bar_h
 }
 
@@ -743,7 +628,6 @@ unsafe fn layout_main(hwnd: HWND) {
     let mut y = CONTENT_TOP_PAD;
 
     (*st).inner_w = client_inner_w(hwnd);
-    (*st).status_strip_rect = RECT::default();
 
     y = layout_bridge_section(
         hwnd,
@@ -778,7 +662,7 @@ unsafe fn layout_main(hwnd: HWND) {
     (*st).activity_list_top = y;
 
     let footer_top = client_h - (*st).bottom_bar_h;
-    let activity_fixed_h = (*st).post_list_gap + (*st).sync_row_h + (*st).post_sync_sect;
+    let activity_fixed_h = (*st).post_list_gap + (*st).post_sync_sect;
     let available = footer_top - y - activity_fixed_h;
     let new_lb_h = if available >= MIN_ACTIVITY_LIST_H {
         available
@@ -798,25 +682,6 @@ unsafe fn layout_main(hwnd: HWND) {
         y + 1,
         (*st).inner_w - 2,
         new_lb_h - 2,
-        SWP_NOZORDER,
-    )
-    .ok();
-    y += new_lb_h + (*st).post_list_gap;
-    (*st).sync_footer_rect = RECT {
-        left: M,
-        top: y,
-        right: M + (*st).inner_w,
-        bottom: y + (*st).sync_row_h,
-    };
-    let footer_pad_x = 10;
-    let footer_pad_y = 8;
-    SetWindowPos(
-        GetDlgItem(hwnd, IDC_SYNC_STATUS as i32),
-        None,
-        M + footer_pad_x,
-        y + footer_pad_y,
-        (*st).inner_w - footer_pad_x * 2,
-        LBL_H,
         SWP_NOZORDER,
     )
     .ok();
