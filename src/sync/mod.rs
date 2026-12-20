@@ -1363,6 +1363,7 @@ fn upload_all(
                 Err(err) if err == CHANGING => {
                     reporter.line(format!("Waiting to upload {}", u.rel))
                 }
+                Err(_) if ctx.stopping() => {}
                 Err(err) => reporter.line(format!("Could not sync {}: {err}", u.rel)),
             }
             result
@@ -1382,6 +1383,7 @@ fn upload_all(
                 );
                 done += 1;
             }
+            Err(_) if ctx.stopping() => {}
             Err(err) => {
                 logs::append(&format!("sync: upload {} failed: {err}", u.rel));
                 out.retry = true;
@@ -1428,6 +1430,7 @@ fn download_all(
                 Err(err) if err == CHANGING => {
                     reporter.line(format!("Waiting to download {}", d.rel))
                 }
+                Err(_) if ctx.stopping() => {}
                 Err(err) => reporter.line(format!("Could not sync {}: {err}", d.rel)),
             }
             result
@@ -1447,6 +1450,7 @@ fn download_all(
                 );
                 done += 1;
             }
+            Err(_) if ctx.stopping() => {}
             Err(err) => {
                 logs::append(&format!("sync: download {} failed: {err}", d.rel));
                 out.retry = true;
@@ -1517,6 +1521,7 @@ fn delete_remote_batch(
                 state.files.remove(*rel);
                 done.push((*rel).clone());
             }
+            Err(_) if ctx.stopping() => {}
             Err(err) => {
                 logs::append(&format!("sync: delete {rel} failed: {err}"));
                 out.retry = true;

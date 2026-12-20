@@ -158,7 +158,7 @@ Engine behavior:
   - Header showing watch folder (clickable to open in Explorer/Finder, folder file count + total size `1,234 files · 2.3 GB`, and Change/Choose action) and server status (destination name, connected/connecting/offline/reconnect state, and connect/reconnect/disconnect actions).
   - **Sync band**: one clean line while idle (`All synced` + `Last sync HH:MM`, **never** "100%" or a bar when done); progress bar, percentage, upload/download byte split & speed, and ETA while active or comparing hashes.
   - **Activity list**: last 24 hours, newest first, one row per file with latest state, direction arrow (`↑`/`↓`/`→`/`✕`), and sync timestamp (`HH:MM` / `Yesterday HH:MM`); double-click opens file (or nearest existing parent folder), right-click reveals in Explorer/Finder.
-  - **Footer**: version, GitHub link, **Update** button (shown when a newer release exists), author link.
+  - **Footer**: **Start with Windows** / **Start at Login** and **Auto-update** checkboxes in the bottom bar on both Windows and macOS, followed by version, GitHub link, **Update** button (shown when a newer release exists), and author link.
 - **Tray / menu bar**:
   - Closing main window hides to tray/menu bar; clicking/double-clicking tray icon reopens it.
   - Live icon and tooltip reflecting idle / syncing / paused / offline / reconnect-required / last sync time.

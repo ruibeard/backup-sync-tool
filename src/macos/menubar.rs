@@ -73,7 +73,10 @@ define_class!(
         }
         #[unsafe(method(bstAuto:))]
         fn bst_auto(&self, _: Option<&AnyObject>) {
-            with_shared(do_toggle_auto_update);
+            with_shared(|s| {
+                do_toggle_auto_update(s);
+                refresh_status_window(s);
+            });
         }
         #[unsafe(method(bstLogs:))]
         fn bst_logs(&self, _: Option<&AnyObject>) {
@@ -390,6 +393,8 @@ fn snapshot_from(host: &SyncHost, update_available: bool) -> StatusSnapshot {
         paired,
         connected,
         server_status,
+        start_at_login: host.config.start_with_windows,
+        auto_update: host.config.auto_update,
         activity_lines: app.activity.iter().rev().cloned().collect(),
         syncing,
         need_files: app.need_files,
@@ -433,6 +438,14 @@ fn open_main_window(shared: &Shared) {
         StatusAction::ChooseWatch => start_set_watch(&shared_cb),
         StatusAction::Pair => start_pair(&shared_cb),
         StatusAction::Disconnect => start_disconnect(&shared_cb),
+        StatusAction::ToggleLogin => {
+            do_toggle_login(&shared_cb);
+            refresh_status_window(&shared_cb);
+        }
+        StatusAction::ToggleAutoUpdate => {
+            do_toggle_auto_update(&shared_cb);
+            refresh_status_window(&shared_cb);
+        }
         StatusAction::Update => start_update(&shared_cb),
         StatusAction::OpenGithub => {
             status_window::open_url("https://github.com/ruibeard/backup-sync-tool")

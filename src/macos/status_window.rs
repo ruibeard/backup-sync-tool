@@ -7,8 +7,8 @@ use objc2::runtime::{AnyObject, ProtocolObject, Sel};
 use objc2::{define_class, msg_send, sel, AnyThread, MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{
     NSApplication, NSApplicationActivationPolicy, NSBackingStoreType, NSBezelStyle, NSBorderType,
-    NSBox, NSBoxType, NSButton, NSColor, NSControlSize,
-    NSFont, NSFontAttributeName, NSForegroundColorAttributeName, NSImage,
+    NSBox, NSBoxType, NSButton, NSButtonType, NSColor, NSControlSize, NSControlStateValueOff,
+    NSControlStateValueOn, NSFont, NSFontAttributeName, NSForegroundColorAttributeName, NSImage,
     NSAutoresizingMaskOptions, NSImageScaling, NSImageView, NSLineBreakMode, NSMenu, NSMenuItem, NSProgressIndicator, NSProgressIndicatorStyle,
     NSControlTextEditingDelegate, NSScrollView, NSTableColumn, NSTableColumnResizingOptions,
     NSTableView, NSTableViewColumnAutoresizingStyle, NSTableViewDataSource, NSTableViewDelegate,
@@ -27,7 +27,7 @@ const W: f64 = 540.0;
 const H: f64 = 540.0;
 const PAD: f64 = 20.0;
 const COL_GAP: f64 = 16.0;
-const ACT_H: f64 = 322.0;
+const ACT_H: f64 = 294.0;
 const BTN_H: f64 = 28.0;
 const ROW_H: f64 = 24.0;
 /// Height of the bar and the detail line, hidden while idle.
@@ -47,6 +47,8 @@ pub enum StatusAction {
     ChooseWatch,
     Pair,
     Disconnect,
+    ToggleLogin,
+    ToggleAutoUpdate,
     Update,
     OpenGithub,
     OpenAuthor,
@@ -59,6 +61,8 @@ pub struct StatusSnapshot {
     pub paired: bool,
     pub connected: bool,
     pub server_status: String,
+    pub start_at_login: bool,
+    pub auto_update: bool,
     /// Newest first, each with the Unix time it arrived.
     pub activity_lines: Vec<(u64, String)>,
     pub syncing: bool,
@@ -124,6 +128,8 @@ struct Widgets {
     table: Retained<NSTableView>,
     caption: Retained<NSTextField>,
     scroll: Retained<NSScrollView>,
+    login: Retained<NSButton>,
+    auto_update: Retained<NSButton>,
     version: Retained<NSTextField>,
     update_btn: Retained<NSButton>,
     more: Retained<NSButton>,
@@ -175,6 +181,14 @@ define_class!(
         #[unsafe(method(actDisconnect:))]
         fn act_disconnect(&self, _: Option<&AnyObject>) {
             fire(StatusAction::Disconnect);
+        }
+        #[unsafe(method(actLogin:))]
+        fn act_login(&self, _: Option<&AnyObject>) {
+            fire(StatusAction::ToggleLogin);
+        }
+        #[unsafe(method(actAuto:))]
+        fn act_auto(&self, _: Option<&AnyObject>) {
+            fire(StatusAction::ToggleAutoUpdate);
         }
         #[unsafe(method(actMore:))]
         fn act_more(&self, _: Option<&AnyObject>) {
@@ -559,10 +573,16 @@ fn paint(ui: &Widgets, s: &StatusSnapshot) {
     };
     set_text(&ui.watch, watch);
     ui.watch.setToolTip(Some(&NSString::from_str(watch)));
-    // The real Finder icon of the folder (custom icons too).
+    // The real Finder icon of the folder (custom icons too); fall back to a
+    // real folder icon if the configured path does not exist yet on disk.
     if *ui.folder_path.borrow() != s.watch_folder {
         *ui.folder_path.borrow_mut() = s.watch_folder.clone();
-        let path = if s.watch_folder.trim().is_empty() { "/Users" } else { s.watch_folder.as_str() };
+        let trimmed = s.watch_folder.trim();
+        let path = if !trimmed.is_empty() && std::path::Path::new(trimmed).is_dir() {
+            trimmed
+        } else {
+            "/Users"
+        };
         let img = objc2_app_kit::NSWorkspace::sharedWorkspace().iconForFile(&NSString::from_str(path));
         ui.folder_icon.setImage(Some(&img));
     }
@@ -734,6 +754,16 @@ fn paint(ui: &Widgets, s: &StatusSnapshot) {
         unsafe { ui.table.deselectAll(None) };
     }
 
+    ui.login.setState(if s.start_at_login {
+        NSControlStateValueOn
+    } else {
+        NSControlStateValueOff
+    });
+    ui.auto_update.setState(if s.auto_update {
+        NSControlStateValueOn
+    } else {
+        NSControlStateValueOff
+    });
     set_text(&ui.version, &format!("v{}", s.version));
     ui.update_btn.setHidden(!s.update_available);
 }
@@ -935,9 +965,27 @@ fn build(mtm: MainThreadMarker) -> Widgets {
     empty.setHidden(true);
     root.addSubview(&empty);
 
-    // —— Footer ——
-    add_sep(&root, mtm, rect(PAD, top(150.0 + ACT_H + 16.0, 1.0), inner, 1.0));
-    let foot_y = 12.0;
+    // —— Settings + Footer ——
+    let set_sep_y = 150.0 + ACT_H + 12.0;
+    add_sep(&root, mtm, rect(PAD, top(set_sep_y, 1.0), inner, 1.0));
+    let login = switch(
+        mtm,
+        &target,
+        "Start at Login",
+        sel!(actLogin:),
+        rect(PAD, top(set_sep_y + 10.0, 22.0), 130.0, 22.0),
+    );
+    root.addSubview(&login);
+    let auto_update = switch(
+        mtm,
+        &target,
+        "Auto-update",
+        sel!(actAuto:),
+        rect(PAD + 140.0, top(set_sep_y + 10.0, 22.0), 120.0, 22.0),
+    );
+    root.addSubview(&auto_update);
+
+    let foot_y = 14.0;
     let version = label(
         mtm,
         &format!("v{}", env!("CARGO_PKG_VERSION")),
@@ -988,6 +1036,8 @@ fn build(mtm: MainThreadMarker) -> Widgets {
         table,
         caption,
         scroll,
+        login,
+        auto_update,
         version,
         update_btn,
         more,
@@ -1109,6 +1159,25 @@ fn link_btn_colored(
         )
     };
     b.setAttributedTitle(&attributed);
+    unsafe {
+        b.setTarget(Some(&*(target as *const StatusTarget as *const AnyObject)));
+        b.setAction(Some(action));
+    }
+    b
+}
+
+fn switch(
+    mtm: MainThreadMarker,
+    target: &StatusTarget,
+    title: &str,
+    action: Sel,
+    frame: NSRect,
+) -> Retained<NSButton> {
+    let b = NSButton::new(mtm);
+    b.setTitle(&NSString::from_str(title));
+    b.setButtonType(NSButtonType::Switch);
+    b.setControlSize(NSControlSize::Small);
+    b.setFrame(frame);
     unsafe {
         b.setTarget(Some(&*(target as *const StatusTarget as *const AnyObject)));
         b.setAction(Some(action));
