@@ -1,5 +1,5 @@
 // ── WM_DRAWITEM ───────────────────────────────────────────────────────────────
-const BLUE_IDS: &[u16] = &[IDC_UPDATE_LINK];
+const BLUE_IDS: &[u16] = &[IDC_UPDATE_LINK, IDC_SETUP_QR, IDC_SETUP_PICK];
 const BORDERLESS_IDS: &[u16] = &[IDC_GITHUB];
 const BRIDGE_BTN_IDS: &[u16] = &[
     IDC_OPEN_LOCAL_FOLDER,

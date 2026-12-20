@@ -265,6 +265,8 @@ where
 
 // ── Colours  0x00BBGGRR ──────────────────────────────────────────────────────
 const C_WIN_BG: u32 = 0x00FFFFFF;
+/// A setup step not reached yet.
+const C_GUIDE_DIM: u32 = 0x00B4ACA4;
 const C_LABEL: u32 = 0x00554833;
 const C_INPUT_BG: u32 = 0x00FFFFFF;
 const C_INPUT_BORDER: u32 = 0x00E6DDD7;
@@ -296,6 +298,11 @@ const IDC_ACTIVITY_SUBHDR: u16 = 216;
 const IDC_PAIR_DEVICE: u16 = 217;
 const IDC_DISCONNECT_DEVICE: u16 = 224;
 const IDC_PAUSE_SYNC: u16 = 225;
+// Setup guide buttons (see `crate::setup_guide`).
+const IDC_SETUP_QR: u16 = 226;
+const IDC_SETUP_PICK: u16 = 227;
+const IDC_SETUP_CHANGE: u16 = 228;
+const SETUP_BTN_IDS: [u16; 3] = [IDC_SETUP_QR, IDC_SETUP_PICK, IDC_SETUP_CHANGE];
 const PAUSE_BTN_W: i32 = 76;
 const PAUSE_BTN_GAP: i32 = 10;
 
@@ -501,6 +508,11 @@ const C_BRIDGE_PATH_TXT: u32 = 0x008B7464;
 const C_PROGRESS_TRACK: u32 = 0x00E0E0E0;
 
 const MIN_ACTIVITY_LIST_H: i32 = 152;
+// Setup guide: while not paired it fills the window above the footer.
+// Left edge of the guide block, from the client edge.
+const GUIDE_X: i32 = 40;
+// Least space above and below the block.
+const GUIDE_MARGIN_Y: i32 = 36;
 const INNER_W: i32 = WIN_W - M * 2; // usable inner width
 /// The list keeps the last 24 hours, up to this many rows.
 const MAX_ACTIVITY_ROWS: usize = crate::activity_log::MAX_ROWS;
@@ -614,6 +626,13 @@ struct WndState {
     activity_epoch: u64,
     activity_rows: Vec<ActivityRow>,
     activity_show_empty: bool,
+    /// What the setup guide last showed; empty = not yet drawn.
+    guide_key: String,
+    /// Area the guide fills; empty while paired.
+    guide_rect: RECT,
+    hfont_guide_head: HFONT,
+    hfont_guide_step: HFONT,
+    guide_icon: HICON,
 }
 
 fn bridge_show_sync_band(st: &WndState) -> bool {
@@ -645,6 +664,45 @@ fn bridge_section_total_h(st: &WndState) -> i32 {
         0
     };
     BRIDGE_H + band + GAP
+}
+
+/// The setup guide replaces the activity list until this PC is paired.
+fn setup_guide_on(st: &WndState) -> bool {
+    !is_paired(&st.config)
+}
+
+fn setup_guide_for(st: &WndState) -> crate::setup_guide::SetupGuide {
+    let folder = st.config.watch_folder.trim();
+    let folder_ok = watch_folder_is_valid(folder);
+    // XD's backups folder: say so, with the customer name once the licence is read.
+    let xd = (folder_ok && crate::win::xd::is_xd_default_watch_folder(folder)).then(|| {
+        if st.remote_folder_from_xd {
+            st.detected_customer.as_deref().unwrap_or("")
+        } else {
+            ""
+        }
+    });
+    crate::setup_guide::setup_guide(folder, folder_ok, xd, st.pair_cancel.is_some())
+}
+
+/// Guide layout value (shared with macOS) in pixels.
+fn gl(v: f64) -> i32 {
+    v as i32
+}
+
+/// Top of the guide block inside `guide_rect`.
+fn guide_block_top(st: &WndState) -> i32 {
+    let r = st.guide_rect;
+    r.top + gl(crate::setup_guide::layout::block_top((r.bottom - r.top) as f64, GUIDE_MARGIN_Y as f64))
+}
+
+/// Which control shows a step's button: blue for the next thing to do.
+fn setup_button_id(step: usize, button: &crate::setup_guide::StepButton) -> u16 {
+    match (step, button.primary) {
+        (0, true) => IDC_SETUP_PICK,
+        (0, false) => IDC_SETUP_CHANGE,
+        _ => IDC_SETUP_QR,
+    }
 }
 
 fn activity_subhdr_text() -> String {

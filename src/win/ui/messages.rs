@@ -365,6 +365,7 @@ unsafe fn on_app_remote_folder(hwnd: HWND, lp: LPARAM) -> LRESULT {
     st.remote_folder_from_xd = true;
     invalidate_bridge(hwnd);
     update_server_tooltip(hwnd);
+    refresh_setup_guide(hwnd);
     LRESULT(0)
 }
 

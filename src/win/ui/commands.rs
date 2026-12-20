@@ -45,8 +45,17 @@ unsafe fn on_command(hwnd: HWND, wp: WPARAM) -> LRESULT {
             DestroyWindow(hwnd).ok();
         }
         IDC_BROWSE_LOCAL => {
-            browse_local(hwnd, true);
+            if browse_local(hwnd, true) {
+                pair_after_folder_choice(hwnd);
+            }
         }
+        IDC_SETUP_PICK | IDC_SETUP_CHANGE => {
+            if browse_local(hwnd, true) {
+                refresh_setup_guide(hwnd);
+                pair_after_folder_choice(hwnd);
+            }
+        }
+        IDC_SETUP_QR => show_setup_qr(hwnd),
         IDC_OPEN_LOCAL_FOLDER => do_open_local_folder(hwnd),
         IDC_UPDATE_LINK => do_update(hwnd),
         IDC_GITHUB => do_open_repo(hwnd),
@@ -151,7 +160,7 @@ unsafe fn apply_pairing_folder_hint(hwnd: HWND, watch_folder: &str) {
 }
 
 unsafe fn browse_local(hwnd: HWND, persist_after_select: bool) -> bool {
-    let title: Vec<u16> = "Select local folder\0".encode_utf16().collect();
+    let title: Vec<u16> = "Choose the folder to back up\0".encode_utf16().collect();
     let previous_folder = gettext(hwnd, IDC_WATCH_FOLDER);
     let current_folder = previous_folder.clone();
     let initial_folder = if !current_folder.trim().is_empty() && Path::new(&current_folder).is_dir()
@@ -226,7 +235,9 @@ unsafe fn do_open_local_folder(hwnd: HWND) {
     let folder = gettext(hwnd, IDC_WATCH_FOLDER);
     let folder = folder.trim();
     if !watch_folder_is_valid(folder) {
-        browse_local(hwnd, true);
+        if browse_local(hwnd, true) {
+            pair_after_folder_choice(hwnd);
+        }
         return;
     }
     let _ = windows::Win32::UI::Shell::ShellExecuteW(
@@ -237,6 +248,98 @@ unsafe fn do_open_local_folder(hwnd: HWND) {
         None,
         SW_SHOWNORMAL,
     );
+}
+
+/// Not paired: the guide fills the window above the footer. Hide the
+/// header, sync band and activity list, and place the step buttons.
+unsafe fn layout_setup_guide(hwnd: HWND, client_h: i32) {
+    let st = stmut(hwnd);
+    for id in [
+        IDC_OPEN_LOCAL_FOLDER,
+        IDC_BROWSE_LOCAL,
+        IDC_PAIR_DEVICE,
+        IDC_DISCONNECT_DEVICE,
+        IDC_PAUSE_SYNC,
+        IDC_ACTIVITY_HDR,
+        IDC_ACTIVITY_SUBHDR,
+        IDC_ACTIVITY_LIST,
+    ] {
+        let _ = ShowWindow(GetDlgItem(hwnd, id as i32), SW_HIDE);
+    }
+    st.bridge_rect = RECT::default();
+    st.bridge_progress_rect = RECT::default();
+    st.activity_list_rect = RECT::default();
+    let mut cr = RECT::default();
+    GetClientRect(hwnd, &mut cr).ok();
+    st.guide_rect = RECT {
+        left: 0,
+        top: 0,
+        right: cr.right,
+        bottom: client_h - st.bottom_bar_h,
+    };
+    place_setup_buttons(hwnd);
+}
+
+/// Each step's button sits under its own text; one button per step.
+unsafe fn place_setup_buttons(hwnd: HWND) {
+    use crate::setup_guide::layout as l;
+    let st = stmut(hwnd);
+    let guide = setup_guide_for(st);
+    let top = guide_block_top(st);
+    let mut shown: Vec<u16> = Vec::new();
+    for (i, step) in guide.steps.iter().enumerate() {
+        let Some(spec) = step.button else { continue };
+        let id = setup_button_id(i, &spec);
+        let btn = GetDlgItem(hwnd, id as i32);
+        let y = top + gl(l::STEP_Y[i] + l::button_y(step.has_line()));
+        SetWindowPos(
+            btn,
+            None,
+            GUIDE_X + gl(l::TEXT_X),
+            y,
+            gl(l::BTN_W),
+            gl(l::BTN_H),
+            SWP_NOZORDER,
+        )
+        .ok();
+        let _ = SetWindowTextW(btn, &hstring(spec.label));
+        let _ = ShowWindow(btn, SW_SHOW);
+        let _ = InvalidateRect(btn, None, TRUE);
+        shown.push(id);
+    }
+    for id in SETUP_BTN_IDS {
+        if !shown.contains(&id) {
+            let _ = ShowWindow(GetDlgItem(hwnd, id as i32), SW_HIDE);
+        }
+    }
+}
+
+/// Guide's "Show QR Code": bring back the open QR window, or start pairing.
+unsafe fn show_setup_qr(hwnd: HWND) {
+    let qr = stmut(hwnd).pair_qr_hwnd;
+    if !qr.0.is_null() && IsWindow(qr).as_bool() {
+        let _ = ShowWindow(qr, SW_RESTORE);
+        let _ = SetForegroundWindow(qr);
+        return;
+    }
+    if stmut(hwnd).pair_cancel.is_some() {
+        return;
+    }
+    do_pair_device(hwnd);
+}
+
+/// Not paired yet: once a folder is chosen the next step is the QR code,
+/// so show it straight away (same rule as macOS).
+unsafe fn pair_after_folder_choice(hwnd: HWND) {
+    let st = stmut(hwnd);
+    if is_paired(&st.config)
+        || st.pair_cancel.is_some()
+        || !watch_folder_is_valid(&st.config.watch_folder)
+    {
+        return;
+    }
+    logs::append("Folder chosen while not paired; showing QR code.");
+    do_pair_device(hwnd);
 }
 
 unsafe extern "system" fn browse_local_init_cb(
@@ -575,6 +678,9 @@ fn client_inner_w(hwnd: HWND) -> i32 {
 
 fn required_client_height(st: &WndState) -> i32 {
     let bridge_h = bridge_section_total_h(st);
+    if setup_guide_on(st) {
+        return gl(crate::setup_guide::layout::HEIGHT) + GUIDE_MARGIN_Y * 2 + st.bottom_bar_h;
+    }
     let activity_h = HDR_H + PAD + MIN_ACTIVITY_LIST_H + st.post_list_gap + st.post_sync_sect;
     CONTENT_TOP_PAD + bridge_h + activity_h + st.bottom_bar_h
 }
@@ -633,6 +739,19 @@ unsafe fn layout_main(hwnd: HWND) {
 
     (*st).inner_w = client_inner_w(hwnd);
 
+    if setup_guide_on(&*st) {
+        layout_setup_guide(hwnd, client_h);
+        layout_footer(hwnd, client_h);
+        return;
+    }
+    (*st).guide_rect = RECT::default();
+    for id in SETUP_BTN_IDS {
+        let _ = ShowWindow(GetDlgItem(hwnd, id as i32), SW_HIDE);
+    }
+    for id in [IDC_ACTIVITY_HDR, IDC_ACTIVITY_SUBHDR, IDC_ACTIVITY_LIST] {
+        let _ = ShowWindow(GetDlgItem(hwnd, id as i32), SW_SHOW);
+    }
+
     y = layout_bridge_section(
         hwnd,
         HINSTANCE(GetWindowLongPtrW(hwnd, GWLP_HINSTANCE) as *mut _),
@@ -689,7 +808,14 @@ unsafe fn layout_main(hwnd: HWND) {
         SWP_NOZORDER,
     )
     .ok();
-    y = footer_top;
+    layout_footer(hwnd, client_h);
+}
+
+/// Bottom bar: start/auto-update checkboxes, then version and links.
+unsafe fn layout_footer(hwnd: HWND, client_h: i32) {
+    let st = state_ptr(hwnd);
+    let footer_top = client_h - (*st).bottom_bar_h;
+    let mut y = footer_top;
     (*st).footer_panel_rect = RECT {
         left: 0,
         top: footer_top.saturating_sub(1),

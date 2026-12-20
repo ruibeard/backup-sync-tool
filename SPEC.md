@@ -126,6 +126,11 @@ Response includes `code`, `approve_url` (QR target), `poll_token`, `poll_interva
 
 Approval returns once via poll: `status: "approved"`, `device_uuid`, `device_token`, `customer` (no store keys). Both Windows and macOS use the shared cancellable flow and status mapper in `src/pairing.rs`. Desktop validates all fields, stages and protects the token, atomically saves config, and starts sync. Failed, cancelled, or rejected pairing must never replace an active pairing. Re-pairing the same machine revokes the previous active device row on Laravel.
 
+**First-run flow** (same on both OSes): while not paired, the window and the QR panel lead the user through two steps — choose the folder to back up, then scan the QR code (`src/setup_guide.rs` holds the shared words). The QR code opens on its own, with no extra click, when:
+- a folder is chosen while not paired (from the guide, **Choose…**, or a missing-folder link), or
+- the app is opened interactively, not paired, with a valid `watch_folder` already set (on Windows this includes the XD Software backups folder found on first launch). Never on a `--background` start.
+Cancelling or closing the QR panel never reopens it until the user asks again.
+
 Default `pair_api_base` = `https://box.rui.cam` (editable + persisted: Windows via **Change Server** in the pairing window; macOS via tray **Advanced → Control plane URL…** or **Change Server…** in the pairing panel).
 
 ### Disconnect
@@ -159,7 +164,11 @@ Engine behavior:
 - **Main window**:
   - Header showing watch folder (clickable to open in Explorer/Finder — or folder picker when missing/unset — folder file count + total size `1,234 files · 2.3 GB`, and Change/Choose action; stale nonexistent paths are never shown) and server status (destination name, connected/connecting/offline/missing-folder/reconnect state, and connect/reconnect/disconnect actions — kept accessible even if the watch folder is missing).
   - **Sync band**: one clean line while idle (`All synced` + `Last sync HH:MM`, **never** "100%" or a bar when done; `Watch folder not found` / `Offline, retrying…` / `Paused` when not synced); progress bar, percentage, upload/download byte split & speed, and ETA while active or comparing hashes; **Pause / Resume** button on the right whenever paired.
-  - **Activity list**: last 24 hours, newest first, one row per file with latest state, direction arrow (`↑`/`↓`/`→`/`✕`), and sync timestamp (`HH:MM` / `Yesterday HH:MM`); auto-clears on Disconnect (leaving just `Disconnected from <name>.`) and on watch-folder change (diagnostic `logs/` stay untouched); double-click opens file (or nearest existing parent folder), right-click reveals in Explorer/Finder or runs **Clear Activity**.
+  - **Setup guide** (while not paired): fills the window above the footer in place of the header, sync band and activity list; the window shrinks to fit it. Keep it to a few words — no explanatory sentences. App icon + **Set up backup**, then two numbered steps (tick when done), each with its own button under it:
+    - **1 Choose a folder** — **Choose Folder…** (primary). Once set: ticked, the path under the title, and **Change Folder…** (secondary; still offered while pairing). On Windows, when the folder is the XD Software backups folder, the title reads **XD Software folder found**.
+    - **2 Scan the QR code** — **Show QR Code** (primary) once a folder is set; `Waiting for approval…` under the title while a request is open, and the button then brings the open QR panel to the front instead of starting a new request.
+    - The QR panel is titled **Connect this computer** with the heading **Scan with your phone to connect**.
+  - **Activity list** (once paired): last 24 hours, newest first, one row per file with latest state, direction arrow (`↑`/`↓`/`→`/`✕`), and sync timestamp (`HH:MM` / `Yesterday HH:MM`); auto-clears on Disconnect (leaving just `Disconnected from <name>.`) and on watch-folder change (diagnostic `logs/` stay untouched); double-click opens file (or nearest existing parent folder), right-click reveals in Explorer/Finder or runs **Clear Activity**.
   - **Footer**: **Start with Windows** / **Start at Login** and **Auto-update** checkboxes in the bottom bar on both Windows and macOS, followed by version, GitHub link, **Update** button (shown when a newer release exists), and author link.
 - **Tray / menu bar**:
   - Closing main window hides to tray/menu bar; clicking/double-clicking tray icon reopens it.

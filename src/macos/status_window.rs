@@ -89,6 +89,8 @@ pub struct StatusSnapshot {
     pub synced_at: u64,
     /// "1,234 files · 2.3 GB", or empty before the first count.
     pub folder_summary: String,
+    /// A pairing request is open (QR code showing or being fetched).
+    pub pairing: bool,
 }
 
 type ActionFn = Arc<dyn Fn(StatusAction) + Send + Sync>;
@@ -141,7 +143,32 @@ struct Widgets {
     list_sep: Retained<NSBox>,
     empty: Retained<NSTextField>,
     change: Retained<NSButton>,
+    /// Header, sync band and activity: hidden while the guide shows.
+    main: Retained<NSView>,
+    guide: Guide,
 }
+
+/// First-run setup guide: while this Mac is not paired it is all the window
+/// shows above the footer. Same words and layout as Windows
+/// (`crate::setup_guide`).
+struct Guide {
+    view: Retained<NSView>,
+    circles: [Retained<NSImageView>; 2],
+    titles: [Retained<NSTextField>; 2],
+    bodies: [Retained<NSTextField>; 2],
+    paths: [Retained<NSTextField>; 2],
+    buttons: [Retained<NSButton>; 2],
+}
+
+/// Footer: its separator line and everything below it.
+const FOOTER_H: f64 = H - (150.0 + ACT_H + 12.0);
+/// Guide area above the footer. While the guide shows, the window shrinks
+/// to fit it (as on Windows) instead of keeping the activity list's height.
+const GUIDE_AREA_H: f64 = crate::setup_guide::layout::HEIGHT + GUIDE_MARGIN_Y * 2.0;
+/// Least space above and below the guide block.
+const GUIDE_MARGIN_Y: f64 = 36.0;
+/// Left edge of the guide block.
+const GUIDE_X: f64 = 48.0;
 
 struct Live {
     widgets: Widgets,
@@ -719,10 +746,11 @@ fn paint(ui: &Widgets, s: &StatusSnapshot) {
 
     // Sync band: same states and words as Windows.
     let moving = s.syncing && !s.checking;
-    let busy = moving || s.checking || s.connecting;
+    // Not paired: "Connecting…" is the pairing request, not a sync check.
+    let busy = s.paired && (moving || s.checking || s.connecting);
     let head = if s.paused {
         "Paused".to_string()
-    } else if !s.connected && !s.connecting {
+    } else if !s.paired || (!s.connected && !s.connecting) {
         detail.to_string()
     } else if s.checking || s.connecting {
         "Checking…".to_string()
@@ -830,6 +858,7 @@ fn paint(ui: &Widgets, s: &StatusSnapshot) {
         }
     });
     ui.empty.setHidden(ROWS.with(|r| !r.borrow().is_empty()));
+    paint_guide(ui, s, !s.paired, folder_exists);
     if changed {
         ui.table.reloadData();
         // Rows move on every update: a kept selection would point at another file.
@@ -848,6 +877,199 @@ fn paint(ui: &Widgets, s: &StatusSnapshot) {
     });
     set_text(&ui.version, &format!("v{}", s.version));
     ui.update_btn.setHidden(!s.update_available);
+}
+
+fn guide_top() -> f64 {
+    crate::setup_guide::layout::block_top(GUIDE_AREA_H, GUIDE_MARGIN_Y)
+}
+
+/// Top-down y inside the guide area to AppKit's bottom-up y.
+fn guide_y(y: f64, h: f64) -> f64 {
+    GUIDE_AREA_H - y - h
+}
+
+/// Window height: just the guide and footer while not paired, full height
+/// once paired. The top edge stays put; views keep their bottom-up frames,
+/// so the footer stays at the bottom and the hidden header is clipped.
+fn fit_window(ui: &Widgets, on: bool) {
+    let want = if on { FOOTER_H + GUIDE_AREA_H } else { H };
+    let frame = ui.window.frame();
+    let content = ui.window.contentRectForFrameRect(frame);
+    let delta = want - content.size.height;
+    if delta.abs() < 0.5 {
+        return;
+    }
+    let mut f = frame;
+    f.origin.y -= delta;
+    f.size.height += delta;
+    ui.window.setFrame_display(f, true);
+}
+
+fn paint_guide(ui: &Widgets, s: &StatusSnapshot, on: bool, folder_ok: bool) {
+    use crate::setup_guide::{layout as gl, StepAction};
+    let g = &ui.guide;
+    g.view.setHidden(!on);
+    ui.main.setHidden(on);
+    fit_window(ui, on);
+    // Return goes to the guide's blue button while it shows.
+    let pair_key = if on { "" } else { "\r" };
+    if ui.pair.keyEquivalent().to_string() != pair_key {
+        ui.pair.setKeyEquivalent(&NSString::from_str(pair_key));
+    }
+    if !on {
+        for b in &g.buttons {
+            b.setKeyEquivalent(&NSString::from_str(""));
+        }
+        return;
+    }
+    let guide = crate::setup_guide::setup_guide(&s.watch_folder, folder_ok, None, s.pairing);
+    let top = guide_top();
+    for (i, step) in guide.steps.iter().enumerate() {
+        let (sym, tint) = if step.done {
+            ("checkmark.circle.fill", crate::macos::brand::green())
+        } else if step.current {
+            (if i == 0 { "1.circle.fill" } else { "2.circle.fill" }, NSColor::controlAccentColor())
+        } else {
+            (if i == 0 { "1.circle" } else { "2.circle" }, NSColor::tertiaryLabelColor())
+        };
+        if let Some(img) = NSImage::imageWithSystemSymbolName_accessibilityDescription(
+            &NSString::from_str(sym),
+            Some(&NSString::from_str(step.title)),
+        ) {
+            g.circles[i].setImage(Some(&img));
+        }
+        g.circles[i].setContentTintColor(Some(&tint));
+        set_text(&g.titles[i], step.title);
+        let reached = step.done || step.current;
+        let title_color = if reached {
+            NSColor::labelColor()
+        } else {
+            NSColor::tertiaryLabelColor()
+        };
+        g.titles[i].setTextColor(Some(&title_color));
+        set_text(&g.bodies[i], step.note);
+        g.bodies[i].setHidden(step.note.is_empty());
+        let body_color = if reached {
+            NSColor::secondaryLabelColor()
+        } else {
+            NSColor::tertiaryLabelColor()
+        };
+        g.bodies[i].setTextColor(Some(&body_color));
+        set_text(&g.paths[i], &step.path);
+        g.paths[i].setToolTip(Some(&NSString::from_str(&step.path)));
+        g.paths[i].setHidden(step.path.is_empty());
+
+        let btn = &g.buttons[i];
+        let Some(spec) = step.button else {
+            btn.setHidden(true);
+            btn.setKeyEquivalent(&NSString::from_str(""));
+            continue;
+        };
+        btn.setHidden(false);
+        if btn.title().to_string() != spec.label {
+            btn.setTitle(&NSString::from_str(spec.label));
+        }
+        // Blue (default button) for the next thing to do; grey otherwise.
+        let key = if spec.primary { "\r" } else { "" };
+        if btn.keyEquivalent().to_string() != key {
+            btn.setKeyEquivalent(&NSString::from_str(key));
+        }
+        let action = match spec.action {
+            StepAction::ChooseFolder => sel!(actChoose:),
+            StepAction::ShowQr => sel!(actPair:),
+        };
+        unsafe { btn.setAction(Some(action)) };
+        let y = top + gl::STEP_Y[i] + gl::button_y(step.has_line());
+        // Large push buttons draw their bezel 1 pt inside the frame: line the
+        // bezel up with the text above.
+        let frame = rect(
+            GUIDE_X + gl::TEXT_X - 1.0,
+            guide_y(y - 2.0, gl::BTN_H + 4.0),
+            gl::BTN_W + 12.0,
+            gl::BTN_H + 4.0,
+        );
+        if btn.frame() != frame {
+            btn.setFrame(frame);
+        }
+    }
+}
+
+fn build_guide(mtm: MainThreadMarker, target: &StatusTarget, root: &NSView) -> Guide {
+    use crate::setup_guide::layout as gl;
+    let view = NSView::new(mtm);
+    view.setFrame(rect(0.0, FOOTER_H, W, GUIDE_AREA_H));
+    view.setHidden(true);
+    let top = guide_top();
+    let block_w = W - GUIDE_X * 2.0;
+
+    let icon = NSImageView::new(mtm);
+    icon.setFrame(rect(GUIDE_X, guide_y(top, gl::ICON), gl::ICON, gl::ICON));
+    icon.setImageScaling(NSImageScaling::ScaleProportionallyUpOrDown);
+    if let Some(img) = NSImage::imageNamed(&NSString::from_str("NSApplicationIcon")) {
+        icon.setImage(Some(&img));
+    }
+    view.addSubview(&icon);
+    let head_w = block_w - gl::HEAD_X;
+    let heading = label(
+        mtm,
+        crate::setup_guide::HEADING,
+        rect(GUIDE_X + gl::HEAD_X, guide_y(top + gl::HEAD_Y, gl::HEAD_H), head_w, gl::HEAD_H),
+        22.0,
+        true,
+    );
+    view.addSubview(&heading);
+
+    let text_x = GUIDE_X + gl::TEXT_X;
+    let text_w = block_w - gl::TEXT_X;
+    let mk_step = |y: f64| {
+        let circle = NSImageView::new(mtm);
+        circle.setFrame(rect(GUIDE_X, guide_y(y, gl::CIRCLE), gl::CIRCLE, gl::CIRCLE));
+        circle.setImageScaling(NSImageScaling::ScaleProportionallyUpOrDown);
+        view.addSubview(&circle);
+        let title = label(
+            mtm,
+            "",
+            rect(text_x, guide_y(y + gl::TITLE_Y, gl::TITLE_H), text_w, gl::TITLE_H),
+            15.0,
+            true,
+        );
+        view.addSubview(&title);
+        let body = label(
+            mtm,
+            "",
+            rect(text_x, guide_y(y + gl::LINE_Y, gl::LINE_H), text_w, gl::LINE_H),
+            13.0,
+            false,
+        );
+        body.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
+        view.addSubview(&body);
+        let path = label(
+            mtm,
+            "",
+            rect(text_x, guide_y(y + gl::LINE_Y, gl::LINE_H), text_w, gl::LINE_H),
+            13.0,
+            false,
+        );
+        path.setLineBreakMode(NSLineBreakMode::ByTruncatingMiddle);
+        path.setHidden(true);
+        view.addSubview(&path);
+        let btn = button(mtm, target, "", sel!(actPair:), rect(text_x, 0.0, gl::BTN_W, gl::BTN_H));
+        btn.setControlSize(NSControlSize::Large);
+        btn.setHidden(true);
+        view.addSubview(&btn);
+        (circle, title, body, path, btn)
+    };
+    let (c0, t0, b0, p0, k0) = mk_step(top + gl::STEP_Y[0]);
+    let (c1, t1, b1, p1, k1) = mk_step(top + gl::STEP_Y[1]);
+    root.addSubview(&view);
+    Guide {
+        view,
+        circles: [c0, c1],
+        titles: [t0, t1],
+        bodies: [b0, b1],
+        paths: [p0, p1],
+        buttons: [k0, k1],
+    }
 }
 
 fn build(mtm: MainThreadMarker) -> Widgets {
@@ -876,6 +1098,11 @@ fn build(mtm: MainThreadMarker) -> Widgets {
     let root = NSView::new(mtm);
     root.setFrame(rect(0.0, 0.0, W, H));
     window.setContentView(Some(&root));
+    // Header, band and activity live in `main` so the setup guide can take
+    // their place in one step. Same frame as root: same coordinates.
+    let main = NSView::new(mtm);
+    main.setFrame(rect(0.0, 0.0, W, H));
+    root.addSubview(&main);
 
     let inner = W - PAD * 2.0;
     let col_w = (inner - COL_GAP) / 2.0;
@@ -897,7 +1124,7 @@ fn build(mtm: MainThreadMarker) -> Widgets {
         folder_icon.setTarget(Some(&*(&*target as *const StatusTarget as *const AnyObject)));
         folder_icon.setAction(Some(sel!(actOpen:)));
     }
-    root.addSubview(&folder_icon);
+    main.addSubview(&folder_icon);
 
     let text_x = PAD + 44.0;
     let right_w = 150.0;
@@ -905,27 +1132,27 @@ fn build(mtm: MainThreadMarker) -> Widgets {
     let text_w = inner - 44.0 - right_w - more_w - 16.0;
     let watch = label(mtm, "", rect(text_x, top(16.0, 18.0), text_w, 18.0), 13.0, true);
     watch.setLineBreakMode(NSLineBreakMode::ByTruncatingMiddle);
-    root.addSubview(&watch);
+    main.addSubview(&watch);
     let size = label(mtm, "", rect(text_x, top(36.0, 16.0), text_w, 16.0), 11.0, false);
     size.setTextColor(Some(&NSColor::secondaryLabelColor()));
-    root.addSubview(&size);
+    main.addSubview(&size);
     // "Change…" sits right after the size text; paint() moves it.
     let change = link_btn_colored(mtm, &target, "Change…", sel!(actChoose:), rect(text_x, top(35.0, 18.0), 60.0, 18.0), NSColor::linkColor());
-    root.addSubview(&change);
+    main.addSubview(&change);
 
     // Server: name, then a small cloud and the state.
     let rx = W - PAD - more_w - 8.0 - right_w;
     let server_title = label(mtm, "Server", rect(rx, top(16.0, 18.0), right_w, 18.0), 13.0, true);
     server_title.setAlignment(NSTextAlignment::Right);
-    root.addSubview(&server_title);
+    main.addSubview(&server_title);
     let server_detail = label(mtm, "", rect(rx, top(36.0, 16.0), right_w - 18.0, 16.0), 11.0, false);
     server_detail.setAlignment(NSTextAlignment::Right);
     server_detail.setTextColor(Some(&NSColor::secondaryLabelColor()));
-    root.addSubview(&server_detail);
+    main.addSubview(&server_detail);
     let server_icon = NSImageView::new(mtm);
     server_icon.setFrame(rect(rx + right_w - 14.0, top(37.0, 14.0), 14.0, 14.0));
     server_icon.setImageScaling(NSImageScaling::ScaleProportionallyUpOrDown);
-    root.addSubview(&server_icon);
+    main.addSubview(&server_icon);
 
     // Shown only when not connected; covers the server text.
     let pair_w = 140.0;
@@ -937,7 +1164,7 @@ fn build(mtm: MainThreadMarker) -> Widgets {
         rect(rx + right_w - pair_w, top(20.0, BTN_H), pair_w, BTN_H),
     );
     pair.setKeyEquivalent(&NSString::from_str("\r"));
-    root.addSubview(&pair);
+    main.addSubview(&pair);
 
     let more = NSButton::new(mtm);
     more.setBordered(false);
@@ -956,17 +1183,17 @@ fn build(mtm: MainThreadMarker) -> Widgets {
         more.setTarget(Some(&*(&*target as *const StatusTarget as *const AnyObject)));
         more.setAction(Some(sel!(actMore:)));
     }
-    root.addSubview(&more);
+    main.addSubview(&more);
 
-    add_sep(&root, mtm, rect(PAD, top(66.0, 1.0), inner, 1.0));
+    add_sep(&main, mtm, rect(PAD, top(66.0, 1.0), inner, 1.0));
 
     // —— Sync band: headline + %, Pause/Resume, bar, upload/download + time left ——
     let head = label(mtm, "", rect(PAD, top(80.0, 20.0), inner - 256.0, 20.0), 14.0, true);
-    root.addSubview(&head);
+    main.addSubview(&head);
     // "42%" while moving; "Last sync Yesterday 23:10" when done.
     let pct = label(mtm, "", rect(W - PAD - 170.0, top(80.0, 20.0), 170.0, 20.0), 13.0, true);
     pct.setAlignment(NSTextAlignment::Right);
-    root.addSubview(&pct);
+    main.addSubview(&pct);
     let pause_btn = button(
         mtm,
         &target,
@@ -976,7 +1203,7 @@ fn build(mtm: MainThreadMarker) -> Widgets {
     );
     pause_btn.setControlSize(NSControlSize::Small);
     pause_btn.setHidden(true);
-    root.addSubview(&pause_btn);
+    main.addSubview(&pause_btn);
     let bar = NSProgressIndicator::new(mtm);
     bar.setStyle(NSProgressIndicatorStyle::Bar);
     bar.setControlSize(NSControlSize::Small);
@@ -984,14 +1211,14 @@ fn build(mtm: MainThreadMarker) -> Widgets {
     bar.setMinValue(0.0);
     bar.setMaxValue(100.0);
     bar.setFrame(rect(PAD, top(104.0, 12.0), inner, 12.0));
-    root.addSubview(&bar);
+    main.addSubview(&bar);
     let detail = label(mtm, "", rect(PAD, top(120.0, 16.0), inner - 120.0, 16.0), 11.0, false);
     detail.setTextColor(Some(&NSColor::secondaryLabelColor()));
-    root.addSubview(&detail);
+    main.addSubview(&detail);
     let eta = label(mtm, "", rect(W - PAD - 120.0, top(120.0, 16.0), 120.0, 16.0), 11.0, false);
     eta.setAlignment(NSTextAlignment::Right);
     eta.setTextColor(Some(&NSColor::secondaryLabelColor()));
-    root.addSubview(&eta);
+    main.addSubview(&eta);
 
     // —— Activity ——
     let caption = label(mtm, "ACTIVITY · LAST 24 HOURS", rect(PAD, top(150.0, 16.0), 200.0, 16.0), 11.0, true);
@@ -1000,8 +1227,8 @@ fn build(mtm: MainThreadMarker) -> Widgets {
     list_sep.setBoxType(NSBoxType::Separator);
     list_sep.setTitlePosition(NSTitlePosition::NoTitle);
     list_sep.setFrame(rect(PAD, top(142.0, 1.0), inner, 1.0));
-    root.addSubview(&list_sep);
-    root.addSubview(&caption);
+    main.addSubview(&list_sep);
+    main.addSubview(&caption);
 
     let scroll = NSScrollView::new(mtm);
     scroll.setFrame(rect(PAD, top(150.0, ACT_H), inner, ACT_H));
@@ -1061,12 +1288,13 @@ fn build(mtm: MainThreadMarker) -> Widgets {
     menu.addItem(&clear);
     unsafe { table.setMenu(Some(&menu)) };
     scroll.setDocumentView(Some(&table as &NSView));
-    root.addSubview(&scroll);
+    main.addSubview(&scroll);
     let empty = label(mtm, "No recent activity", rect(PAD, top(150.0 + ACT_H / 2.0 - 10.0, 20.0), inner, 20.0), 12.0, false);
     empty.setAlignment(NSTextAlignment::Center);
     empty.setTextColor(Some(&NSColor::tertiaryLabelColor()));
     empty.setHidden(true);
-    root.addSubview(&empty);
+    main.addSubview(&empty);
+    let guide = build_guide(mtm, &target, &root);
 
     // —— Settings + Footer ——
     let set_sep_y = 150.0 + ACT_H + 12.0;
@@ -1150,6 +1378,8 @@ fn build(mtm: MainThreadMarker) -> Widgets {
         folder_path: RefCell::new("\u{0}".into()),
         list_sep,
         empty,
+        main,
+        guide,
     }
 }
 

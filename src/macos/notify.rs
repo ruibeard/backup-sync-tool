@@ -179,14 +179,14 @@ fn show_pair_panel(code: &str, approve_url: &str, api_base: &str, png: Option<&[
         NSBackingStoreType::Buffered,
         false,
     );
-    panel.setTitle(&NSString::from_str("Pair Backup Sync Tool"));
+    panel.setTitle(&NSString::from_str("Connect this computer"));
     panel.setFloatingPanel(true);
 
     let content = panel.contentView().expect("content view");
 
     content.addSubview(&label(
         mtm,
-        "Scan to pair with the server",
+        "Scan with your phone to connect",
         NSRect {
             origin: NSPoint {
                 x: 18.0,
@@ -223,7 +223,7 @@ fn show_pair_panel(code: &str, approve_url: &str, api_base: &str, png: Option<&[
 
     content.addSubview(&label(
         mtm,
-        "Waiting for admin approval...",
+        "Waiting for approval…",
         NSRect {
             origin: NSPoint { x: 18.0, y: 188.0 },
             size: NSSize {
@@ -299,6 +299,8 @@ fn show_pair_panel(code: &str, approve_url: &str, api_base: &str, png: Option<&[
     let font = NSFont::systemFontOfSize(10.0);
     link.setFont(Some(&font));
     link.setContentTintColor(Some(&crate::macos::brand::green()));
+    // No keyboard focus ring around the link when the panel opens.
+    link.setFocusRingType(objc2_app_kit::NSFocusRingType::None);
     unsafe {
         link.setTarget(Some(
             &*(&*link_target as *const PairLinkTarget as *const AnyObject),
@@ -398,6 +400,22 @@ pub fn is_pair_panel_window(window: &NSWindow) -> bool {
             )
         }
         None => false,
+    }
+}
+
+/// Bring the open QR panel to the front (main thread).
+pub fn focus_pair_panel() {
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
+    // A floating panel hides while the app is inactive: activate first.
+    #[allow(deprecated)]
+    NSApplication::sharedApplication(mtm).activateIgnoringOtherApps(true);
+    if let Ok(guard) = PAIR_PANEL.lock() {
+        if let Some(p) = guard.as_ref() {
+            p.panel.makeKeyAndOrderFront(None);
+            p.panel.orderFrontRegardless();
+        }
     }
 }
 

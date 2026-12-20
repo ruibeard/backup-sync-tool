@@ -53,6 +53,23 @@ pub fn run(hinstance: HINSTANCE, start_minimized: bool) {
         );
         let _ = ShowWindow(hwnd, if start_minimized { SW_HIDE } else { SW_SHOW });
         let _ = UpdateWindow(hwnd);
+        // First run: a folder is set (chosen before, or XD Software's backups
+        // folder found) but this PC is not paired. Show the QR code straight
+        // away, as on macOS. Never on a --background start.
+        let st = state_ptr(hwnd);
+        if !start_minimized
+            && !st.is_null()
+            && !is_paired(&(*st).config)
+            && watch_folder_is_valid(&(*st).config.watch_folder)
+        {
+            logs::append("Not paired, folder set: showing QR code.");
+            let _ = PostMessageW(
+                hwnd,
+                WM_COMMAND,
+                WPARAM(IDC_SETUP_QR as usize),
+                LPARAM(0),
+            );
+        }
 
         let mut msg = MSG::default();
         loop {

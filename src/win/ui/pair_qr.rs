@@ -25,7 +25,7 @@ unsafe fn show_pair_qr_window(parent: HWND) {
     let hwnd = CreateWindowExW(
         WS_EX_DLGMODALFRAME,
         PAIR_QR_CLASS_NAME,
-        w!("Pair Backup Sync Tool"),
+        w!("Connect this computer"),
         WS_CAPTION | WS_SYSMENU | WS_POPUP | WS_VISIBLE,
         CW_USEDEFAULT,
         CW_USEDEFAULT,
@@ -87,7 +87,7 @@ unsafe fn update_pair_qr_window(parent: HWND, code: &str, approve_url: &str) {
 
     let _ = SetWindowTextW(
         GetDlgItem(hwnd, IDC_PAIR_QR_TITLE as i32),
-        &hstring("Scan to pair with the server"),
+        &hstring("Scan with your phone to connect"),
     );
     let _ = SetWindowTextW(
         GetDlgItem(hwnd, IDC_PAIR_QR_SERVER as i32),
@@ -95,7 +95,7 @@ unsafe fn update_pair_qr_window(parent: HWND, code: &str, approve_url: &str) {
     );
     let _ = SetWindowTextW(
         GetDlgItem(hwnd, IDC_PAIR_QR_STATUS as i32),
-        &hstring("Waiting for admin approval..."),
+        &hstring("Waiting for approval…"),
     );
     let _ = SetWindowTextW(
         GetDlgItem(hwnd, IDC_PAIR_QR_CODE as i32),
@@ -203,7 +203,7 @@ unsafe fn pair_qr_on_create(hwnd: HWND) {
         hwnd,
         hi,
         IDC_PAIR_QR_TITLE,
-        "Preparing pairing request...",
+        "Getting your QR code…",
         margin,
         14,
         PAIR_QR_CLIENT_W - margin * 2,
@@ -227,7 +227,7 @@ unsafe fn pair_qr_on_create(hwnd: HWND) {
         hwnd,
         hi,
         IDC_PAIR_QR_STATUS,
-        "Contacting server...",
+        "Contacting server…",
         margin,
         352,
         PAIR_QR_CLIENT_W - margin * 2,

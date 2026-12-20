@@ -125,6 +125,16 @@ unsafe fn on_create(hwnd: HWND) {
         activity_epoch: 0,
         activity_rows: Vec::new(),
         activity_show_empty: true,
+        guide_key: String::new(),
+        guide_rect: RECT::default(),
+        hfont_guide_head: mkfont_px("Segoe UI", 24, FW_SEMIBOLD.0 as i32),
+        hfont_guide_step: mkfont_px("Segoe UI", 16, FW_SEMIBOLD.0 as i32),
+        guide_icon: {
+            let size = gl(crate::setup_guide::layout::ICON);
+            wam::LoadImageW(Some(hi), w!("APP_ICON_IDLE"), IMAGE_ICON, size, size, LR_DEFAULTCOLOR)
+                .map(|h| HICON(h.0))
+                .unwrap_or_default()
+        },
     });
     SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(state) as isize);
 
@@ -305,6 +315,16 @@ unsafe fn build_ui(
             hf_small,
         );
         load_activity_history(hwnd);
+        for (id, label) in [
+            (IDC_SETUP_QR, "Show QR Code"),
+            (IDC_SETUP_PICK, "Choose Folder…"),
+            (IDC_SETUP_CHANGE, "Change Folder…"),
+        ] {
+            let w = gl(crate::setup_guide::layout::BTN_W);
+            let h = gl(crate::setup_guide::layout::BTN_H);
+            mkbtn(hwnd, hi, id, label, 0, 0, w, h, hf_btn);
+            let _ = ShowWindow(GetDlgItem(hwnd, id as i32), SW_HIDE);
+        }
         y += lb_h;
         st.post_list_gap = PAD;
         st.post_sync_sect = SECT;
@@ -407,6 +427,7 @@ unsafe fn build_ui(
     }
 
     layout_main(hwnd);
+    refresh_setup_guide(hwnd);
 }
 
 // ── Control helpers ───────────────────────────────────────────────────────────

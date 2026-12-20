@@ -354,6 +354,16 @@ pub fn run(start_minimized: bool) {
     eprintln!("Menu bar icon is live — look at the top-right of the screen.");
     if !start_minimized {
         open_main_window(&shared);
+        // First run: a folder is already chosen but this Mac is not paired.
+        // Show the QR code straight away (never on a --background start).
+        let ready_to_pair = host
+            .lock()
+            .map(|h| !h.is_paired() && config::watch_folder_is_valid(&h.config.watch_folder))
+            .unwrap_or(false);
+        if ready_to_pair {
+            logs::append("menubar: not paired, folder set → showing QR code");
+            start_pair(&shared);
+        }
     }
     app.run();
 }
@@ -433,6 +443,12 @@ fn snapshot_from(host: &SyncHost, update_available: bool) -> StatusSnapshot {
         } else {
             String::new()
         },
+        pairing: matches!(
+            app.pairing,
+            crate::app::PairingState::Starting
+                | crate::app::PairingState::AwaitingApproval { .. }
+                | crate::app::PairingState::Applying
+        ),
     }
 }
 
@@ -452,6 +468,9 @@ fn open_main_window(shared: &Shared) {
             do_open_finder(&shared_cb);
         }
         StatusAction::ChooseWatch => start_set_watch(&shared_cb),
+        // The QR panel can be behind the main window: bring it back
+        // instead of starting a second request.
+        StatusAction::Pair if notify::pair_panel_is_open() => notify::focus_pair_panel(),
         StatusAction::Pair => start_pair(&shared_cb),
         StatusAction::Disconnect => start_disconnect(&shared_cb),
         StatusAction::TogglePause => toggle_pause(&shared_cb),
@@ -542,7 +561,7 @@ fn start_set_watch(shared: &Shared) {
     logs::append("menubar: Change watch folder…");
     let shared = shared.clone();
     thread::spawn(move || {
-        let path = notify::pick_folder("Choose watch folder");
+        let path = notify::pick_folder("Choose the folder to back up");
         let Some(path) = path else {
             logs::append("menubar: watch folder pick cancelled");
             return;
@@ -558,6 +577,13 @@ fn start_set_watch(shared: &Shared) {
             Ok(()) => {
                 tip(&shared.tray, &format!("Watching {path_disp}"));
                 apply_status(&shared);
+                // Not paired yet: the next step is the QR code, so show it.
+                let unpaired = shared.host.lock().map(|h| !h.is_paired()).unwrap_or(false);
+                if unpaired && !shared.busy.load(Ordering::SeqCst) {
+                    logs::append("menubar: folder chosen while not paired → showing QR code");
+                    let shared = shared.clone();
+                    Queue::main().exec_async(move || start_pair(&shared));
+                }
             }
             Err(err) => {
                 logs::append(&format!("menubar: set watch folder failed: {err}"));
@@ -666,8 +692,8 @@ fn start_pair(shared: &Shared) {
             .map(|h| !config::watch_folder_is_valid(&h.config.watch_folder))
             .unwrap_or(false);
         if needs_folder {
-            tip(&shared.tray, "Choose a folder to sync…");
-            let Some(path) = notify::pick_folder("Choose folder to sync") else {
+            tip(&shared.tray, "Choose the folder to back up…");
+            let Some(path) = notify::pick_folder("Choose the folder to back up") else {
                 logs::append("menubar: pair cancelled at folder picker");
                 shared.busy.store(false, Ordering::SeqCst);
                 apply_status(&shared);
@@ -708,8 +734,12 @@ fn start_pair(shared: &Shared) {
                     "Control plane URL used for pairing.",
                     &current,
                 ) else {
+                    if let Ok(host) = shared.host.lock() {
+                        host.cancel_pairing();
+                    }
                     shared.busy.store(false, Ordering::SeqCst);
                     set_icon(&shared.tray, &shared.icons, IconKind::Idle);
+                    apply_status(&shared);
                     break;
                 };
                 let changed = shared
@@ -743,6 +773,7 @@ fn start_pair(shared: &Shared) {
                 tip(&shared.tray, &format!("Pair failed: {err}"));
                 set_icon(&shared.tray, &shared.icons, IconKind::Idle);
                 shared.busy.store(false, Ordering::SeqCst);
+                refresh_status_window(&shared);
                 break;
             }
         }
@@ -779,6 +810,8 @@ fn run_pair_attempt(shared: &Shared) -> PairAttempt {
     let waiting = format!("Pairing… code {} — {api_base}", start.code);
     tip(&shared.tray, &waiting);
     notify::pair_started(&start.code, &start.approve_url, &api_base);
+    // The 2 s tick skips while pairing: show "Waiting for approval…" now.
+    refresh_status_window(shared);
     let sleep_ms = start.poll_interval_ms.clamp(1000, 10_000);
     let deadline = std::time::Instant::now() + Duration::from_secs(600);
     loop {

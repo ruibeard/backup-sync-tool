@@ -62,6 +62,8 @@ unsafe fn update_bridge_display(hwnd: HWND) {
     };
 
     invalidate_bridge(hwnd);
+    refresh_setup_guide(hwnd);
+    let st = stmut(hwnd);
 
     let want_band = bridge_show_sync_band(st);
     let has_band = st.bridge_progress_rect.bottom > st.bridge_progress_rect.top;
@@ -111,7 +113,8 @@ unsafe fn update_pair_button_enabled(hwnd: HWND) {
     }
     let st = stmut(hwnd);
     let pairing_active = st.pair_cancel.is_some();
-    let show_pair = !pairing_active;
+    // Not paired: the setup guide has its own buttons.
+    let show_pair = !pairing_active && !setup_guide_on(st);
     let _ = ShowWindow(pair_hwnd, if show_pair { SW_SHOW } else { SW_HIDE });
     let _ = EnableWindow(pair_hwnd, show_pair);
     let _ = InvalidateRect(pair_hwnd, None, TRUE);
@@ -122,6 +125,37 @@ unsafe fn update_pair_button_enabled(hwnd: HWND) {
         let _ = ShowWindow(disc_hwnd, if show_disc { SW_SHOW } else { SW_HIDE });
         let _ = EnableWindow(disc_hwnd, show_disc);
         let _ = InvalidateRect(disc_hwnd, None, TRUE);
+    }
+    refresh_setup_guide(hwnd);
+}
+
+/// While not paired the setup guide fills the window. Keep its words and
+/// buttons in step with the folder and pairing state.
+unsafe fn refresh_setup_guide(hwnd: HWND) {
+    let st = stmut(hwnd);
+    if GetDlgItem(hwnd, IDC_SETUP_QR as i32).0.is_null() {
+        return;
+    }
+    let on = setup_guide_on(st);
+    let key = if on {
+        format!("on|{:?}", setup_guide_for(st))
+    } else {
+        "off".to_string()
+    };
+    if st.guide_key == key {
+        return;
+    }
+    let was_on = st.guide_key.starts_with("on|");
+    st.guide_key = key;
+    if on != was_on {
+        // Header, band and list come and go: lay out the whole window.
+        layout_main(hwnd);
+        return;
+    }
+    if on {
+        place_setup_buttons(hwnd);
+        let st = stmut(hwnd);
+        let _ = InvalidateRect(hwnd, Some(&st.guide_rect), TRUE);
     }
 }
 

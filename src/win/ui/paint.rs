@@ -436,6 +436,10 @@ unsafe fn paint_bg(hwnd: HWND, hdc: HDC) {
     if ar.right > ar.left && ar.bottom > ar.top {
         round_rect_color(hdc, &ar, C_INPUT_BG, C_PANEL_BORDER, 8);
     }
+    let gr = (*st).guide_rect;
+    if gr.bottom > gr.top && setup_guide_on(&*st) {
+        draw_setup_guide(hdc, &*st);
+    }
 
     let fp = (*st).footer_panel_rect;
     if fp.bottom > fp.top {
@@ -447,6 +451,69 @@ unsafe fn paint_bg(hwnd: HWND, hdc: HDC) {
         };
         fill_rect_color(hdc, &top_line, C_DIVIDER);
     }
+}
+
+/// Setup guide: app icon, heading, then two numbered steps (a tick when
+/// done). Buttons are real controls placed by `place_setup_buttons`.
+unsafe fn draw_setup_guide(hdc: HDC, st: &WndState) {
+    use crate::setup_guide::layout as l;
+    let guide = setup_guide_for(st);
+    let top = guide_block_top(st);
+    let left = GUIDE_X;
+    let right = st.guide_rect.right - GUIDE_X;
+    SetBkMode(hdc, TRANSPARENT);
+    let line = |hdc: HDC, font: HFONT, color: u32, x: i32, y: i32, h: i32, text: &str, extra: DRAW_TEXT_FORMAT| {
+        SelectObject(hdc, font);
+        SetTextColor(hdc, COLORREF(color));
+        let rc = RECT { left: x, top: y, right, bottom: y + h };
+        draw_text_w(hdc, &rc, text, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | extra);
+    };
+    let of = SelectObject(hdc, st.hfont);
+
+    if !st.guide_icon.0.is_null() {
+        let size = gl(l::ICON);
+        let _ = DrawIconEx(hdc, left, top, st.guide_icon, size, size, 0, HBRUSH(std::ptr::null_mut()), DI_NORMAL);
+    }
+    let head_x = left + gl(l::HEAD_X);
+    line(hdc, st.hfont_guide_head, C_LABEL, head_x, top + gl(l::HEAD_Y), gl(l::HEAD_H), crate::setup_guide::HEADING, DT_END_ELLIPSIS);
+
+    let text_x = left + gl(l::TEXT_X);
+    for (i, step) in guide.steps.iter().enumerate() {
+        let y = top + gl(l::STEP_Y[i]);
+        let size = gl(l::CIRCLE);
+        let circle = RECT { left, top: y, right: left + size, bottom: y + size };
+        let reached = step.done || step.current;
+        let (fill, border, fg) = if step.done {
+            (C_GREEN, C_GREEN, 0x00FFFFFF)
+        } else if step.current {
+            (C_BLUE, C_BLUE, 0x00FFFFFF)
+        } else {
+            (C_WIN_BG, C_GREY_BORDER, C_GUIDE_DIM)
+        };
+        round_rect_color(hdc, &circle, fill, border, size);
+        let (mark, mark_font) = if step.done {
+            ("\u{2713}".to_string(), st.hfont_bridge_check)
+        } else {
+            ((i + 1).to_string(), st.hfont_b)
+        };
+        SelectObject(hdc, mark_font);
+        SetTextColor(hdc, COLORREF(fg));
+        draw_text_w(hdc, &circle, &mark, DT_CENTER | DT_SINGLELINE | DT_VCENTER);
+
+        let (title_color, body_color) = if reached {
+            (C_LABEL, C_STATUS_MUTED)
+        } else {
+            (C_GUIDE_DIM, C_GUIDE_DIM)
+        };
+        line(hdc, st.hfont_guide_step, title_color, text_x, y + gl(l::TITLE_Y), gl(l::TITLE_H), step.title, DT_END_ELLIPSIS);
+        if !step.note.is_empty() {
+            line(hdc, st.hfont, body_color, text_x, y + gl(l::LINE_Y), gl(l::LINE_H), step.note, DT_END_ELLIPSIS);
+        }
+        if !step.path.is_empty() {
+            line(hdc, st.hfont, C_STATUS_MUTED, text_x, y + gl(l::LINE_Y), gl(l::LINE_H), &step.path, DT_PATH_ELLIPSIS);
+        }
+    }
+    SelectObject(hdc, of);
 }
 
 fn bridge_pc_path(st: &WndState) -> String {

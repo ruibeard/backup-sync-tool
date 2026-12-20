@@ -9,6 +9,7 @@ mod logs;
 mod pairing;
 mod paths;
 mod secret;
+mod setup_guide;
 mod sync;
 mod updater;
 
