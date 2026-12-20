@@ -57,6 +57,15 @@ pub fn trim() -> Vec<(u64, String)> {
     lines
 }
 
+/// Drop all persisted activity rows. Keeps `logs/` untouched.
+pub fn clear() {
+    let path = path();
+    if path.exists() {
+        let _ = std::fs::remove_file(&path);
+    }
+    APPENDS.store(0, Ordering::Relaxed);
+}
+
 pub fn append(at: u64, line: &str) {
     let path = path();
     if let Some(dir) = path.parent() {

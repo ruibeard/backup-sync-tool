@@ -47,6 +47,8 @@ pub enum StatusAction {
     ChooseWatch,
     Pair,
     Disconnect,
+    TogglePause,
+    ClearActivity,
     ToggleLogin,
     ToggleAutoUpdate,
     Update,
@@ -122,6 +124,7 @@ struct Widgets {
     pair: Retained<NSButton>,
     head: Retained<NSTextField>,
     pct: Retained<NSTextField>,
+    pause_btn: Retained<NSButton>,
     bar: Retained<NSProgressIndicator>,
     detail: Retained<NSTextField>,
     eta: Retained<NSTextField>,
@@ -181,6 +184,10 @@ define_class!(
         #[unsafe(method(actDisconnect:))]
         fn act_disconnect(&self, _: Option<&AnyObject>) {
             fire(StatusAction::Disconnect);
+        }
+        #[unsafe(method(actPause:))]
+        fn act_pause(&self, _: Option<&AnyObject>) {
+            fire(StatusAction::TogglePause);
         }
         #[unsafe(method(actLogin:))]
         fn act_login(&self, _: Option<&AnyObject>) {
@@ -248,6 +255,24 @@ define_class!(
                 reveal_row(row as usize);
             }
         }
+        #[unsafe(method(actClearActivity:))]
+        fn act_clear_activity(&self, _: Option<&AnyObject>) {
+            fire(StatusAction::ClearActivity);
+        }
+        #[unsafe(method(validateMenuItem:))]
+        fn validate_menu_item(&self, item: &NSMenuItem) -> bool {
+            let action = item.action();
+            if action == Some(sel!(actReveal:)) {
+                let row = LIVE.with(|c| c.borrow().as_ref().map(|l| l.widgets.table.clickedRow()));
+                row.filter(|r| *r >= 0)
+                    .and_then(|r| row_url(r as usize))
+                    .is_some()
+            } else if action == Some(sel!(actClearActivity:)) {
+                ROWS.with(|r| !r.borrow().is_empty())
+            } else {
+                true
+            }
+        }
         #[unsafe(method(actRow:))]
         fn act_row(&self, sender: Option<&AnyObject>) {
             let Some(sender) = sender else { return };
@@ -263,7 +288,7 @@ define_class!(
     unsafe impl NSTableViewDataSource for StatusTarget {
         #[unsafe(method(numberOfRowsInTableView:))]
         fn number_of_rows(&self, _table: &NSTableView) -> NSInteger {
-            ROWS.with(|r| r.borrow().len().max(1) as NSInteger)
+            ROWS.with(|r| r.borrow().len() as NSInteger)
         }
     }
 
@@ -565,20 +590,19 @@ fn set_text(f: &NSTextField, s: &str) {
 }
 
 fn paint(ui: &Widgets, s: &StatusSnapshot) {
-    ROOT.with(|r| *r.borrow_mut() = s.watch_folder.clone());
-    let watch = if s.watch_folder.trim().is_empty() {
-        "Choose a folder to back up…"
+    let trimmed = s.watch_folder.trim();
+    let folder_exists = crate::config::watch_folder_is_valid(trimmed);
+    ROOT.with(|r| *r.borrow_mut() = if folder_exists { trimmed.to_string() } else { String::new() });
+    let watch = if folder_exists {
+        trimmed
     } else {
-        s.watch_folder.as_str()
+        "Choose a folder to back up…"
     };
     set_text(&ui.watch, watch);
     ui.watch.setToolTip(Some(&NSString::from_str(watch)));
     // The real Finder icon of the folder (custom icons too); fall back to a
     // generic folder icon when unset or missing on disk.
-    let trimmed = s.watch_folder.trim();
-    let folder_exists = !trimmed.is_empty() && std::path::Path::new(trimmed).is_dir();
-    let folder_missing = !trimmed.is_empty() && !folder_exists;
-    let icon_key = format!("{}|{}", s.watch_folder, folder_exists);
+    let icon_key = format!("{}|{}", trimmed, folder_exists);
     if *ui.folder_path.borrow() != icon_key {
         *ui.folder_path.borrow_mut() = icon_key;
         let img = if folder_exists {
@@ -604,22 +628,31 @@ fn paint(ui: &Widgets, s: &StatusSnapshot) {
         if let Some(img) = img {
             ui.folder_icon.setImage(Some(&img));
         }
+        ui.folder_icon.setToolTip(Some(&NSString::from_str(if folder_exists {
+            "Open in Finder"
+        } else {
+            "Choose a folder to back up"
+        })));
+        set_link_title(
+            &ui.change,
+            if folder_exists { "Change…" } else { "Choose…" },
+            NSColor::linkColor(),
+        );
     }
-    if folder_missing {
-        set_text(&ui.size, "Folder not found");
-        ui.size.setTextColor(Some(&NSColor::systemRedColor()));
+    let summary = if folder_exists {
+        s.folder_summary.as_str()
     } else {
-        set_text(&ui.size, &s.folder_summary);
-        ui.size.setTextColor(Some(&NSColor::secondaryLabelColor()));
-    }
-    let summary_text = ui.size.stringValue().to_string();
-    let used = if summary_text.is_empty() {
+        ""
+    };
+    set_text(&ui.size, summary);
+    ui.size.setTextColor(Some(&NSColor::secondaryLabelColor()));
+    let used = if summary.is_empty() {
         0.0
     } else {
         ui.size.fittingSize().width + 6.0
     };
     let f = ui.size.frame();
-    ui.change.setFrame(rect(f.origin.x + used, f.origin.y - 1.0, 60.0, 18.0));
+    ui.change.setFrame(rect(f.origin.x + used, f.origin.y - 1.0, 64.0, 18.0));
 
     let lower = s.server_status.to_ascii_lowercase();
     let (sym, tint, title, detail) = if s.connecting {
@@ -637,7 +670,12 @@ fn paint(ui: &Widgets, s: &StatusSnapshot) {
         };
         ("checkmark.icloud.fill", crate::macos::brand::green(), title, "Connected")
     } else {
-        let detail = if lower.contains("pair") || lower.contains("reconnect") || lower.contains("connecting") || lower.contains("offline") {
+        let detail = if lower.contains("pair")
+            || lower.contains("reconnect")
+            || lower.contains("connecting")
+            || lower.contains("offline")
+            || lower.contains("watch folder")
+        {
             s.server_status.as_str()
         } else {
             "Not connected"
@@ -704,6 +742,20 @@ fn paint(ui: &Widgets, s: &StatusSnapshot) {
     };
     ui.pct.setFont(Some(&font));
     ui.pct.setTextColor(Some(&color));
+    ui.pause_btn.setHidden(!s.paired);
+    let pause_title = if s.paused { "Resume" } else { "Pause" };
+    if ui.pause_btn.title().to_string() != pause_title {
+        ui.pause_btn.setTitle(&NSString::from_str(pause_title));
+    }
+    let pct_x = if s.paired {
+        W - PAD - 86.0 - 170.0
+    } else {
+        W - PAD - 170.0
+    };
+    let pct_frame = rect(pct_x, top_y(80.0, 20.0), 170.0, 20.0);
+    if ui.pct.frame() != pct_frame {
+        ui.pct.setFrame(pct_frame);
+    }
     ui.bar.setHidden(!busy);
     set_text(
         &ui.pct,
@@ -908,13 +960,23 @@ fn build(mtm: MainThreadMarker) -> Widgets {
 
     add_sep(&root, mtm, rect(PAD, top(66.0, 1.0), inner, 1.0));
 
-    // —— Sync band: headline + %, bar, upload/download + time left ——
-    let head = label(mtm, "", rect(PAD, top(80.0, 20.0), inner - 170.0, 20.0), 14.0, true);
+    // —— Sync band: headline + %, Pause/Resume, bar, upload/download + time left ——
+    let head = label(mtm, "", rect(PAD, top(80.0, 20.0), inner - 256.0, 20.0), 14.0, true);
     root.addSubview(&head);
     // "42%" while moving; "Last sync Yesterday 23:10" when done.
     let pct = label(mtm, "", rect(W - PAD - 170.0, top(80.0, 20.0), 170.0, 20.0), 13.0, true);
     pct.setAlignment(NSTextAlignment::Right);
     root.addSubview(&pct);
+    let pause_btn = button(
+        mtm,
+        &target,
+        "Pause",
+        sel!(actPause:),
+        rect(W - PAD - 78.0, top(78.0, 24.0), 78.0, 24.0),
+    );
+    pause_btn.setControlSize(NSControlSize::Small);
+    pause_btn.setHidden(true);
+    root.addSubview(&pause_btn);
     let bar = NSProgressIndicator::new(mtm);
     bar.setStyle(NSProgressIndicatorStyle::Bar);
     bar.setControlSize(NSControlSize::Small);
@@ -974,7 +1036,7 @@ fn build(mtm: MainThreadMarker) -> Widgets {
         table.setTarget(Some(&*(&*target as *const StatusTarget as *const AnyObject)));
         table.setDoubleAction(Some(sel!(actRow:)));
     }
-    // Right-click a row: show the file in Finder.
+    // Right-click a row: show the file in Finder, or clear activity.
     let menu = NSMenu::new(mtm);
     let reveal = unsafe {
         NSMenuItem::initWithTitle_action_keyEquivalent(
@@ -986,10 +1048,21 @@ fn build(mtm: MainThreadMarker) -> Widgets {
     };
     unsafe { reveal.setTarget(Some(&*(&*target as *const StatusTarget as *const AnyObject))) };
     menu.addItem(&reveal);
+    menu.addItem(&NSMenuItem::separatorItem(mtm));
+    let clear = unsafe {
+        NSMenuItem::initWithTitle_action_keyEquivalent(
+            NSMenuItem::alloc(mtm),
+            &NSString::from_str("Clear Activity"),
+            Some(sel!(actClearActivity:)),
+            &NSString::from_str(""),
+        )
+    };
+    unsafe { clear.setTarget(Some(&*(&*target as *const StatusTarget as *const AnyObject))) };
+    menu.addItem(&clear);
     unsafe { table.setMenu(Some(&menu)) };
     scroll.setDocumentView(Some(&table as &NSView));
     root.addSubview(&scroll);
-    let empty = label(mtm, "No activity in the last 24 hours", rect(PAD, top(150.0 + ACT_H / 2.0 - 10.0, 20.0), inner, 20.0), 12.0, false);
+    let empty = label(mtm, "No recent activity", rect(PAD, top(150.0 + ACT_H / 2.0 - 10.0, 20.0), inner, 20.0), 12.0, false);
     empty.setAlignment(NSTextAlignment::Center);
     empty.setTextColor(Some(&NSColor::tertiaryLabelColor()));
     empty.setHidden(true);
@@ -1060,6 +1133,7 @@ fn build(mtm: MainThreadMarker) -> Widgets {
         pair,
         head,
         pct,
+        pause_btn,
         bar,
         detail,
         eta,
@@ -1150,22 +1224,8 @@ fn link_btn(
     link_btn_colored(mtm, target, title, action, frame, NSColor::linkColor())
 }
 
-fn link_btn_colored(
-    mtm: MainThreadMarker,
-    target: &StatusTarget,
-    title: &str,
-    action: Sel,
-    frame: NSRect,
-    color: Retained<NSColor>,
-) -> Retained<NSButton> {
-    let b = NSButton::new(mtm);
-    b.setBezelStyle(NSBezelStyle::AccessoryBar);
-    b.setBordered(false);
-    b.setControlSize(NSControlSize::Small);
-    b.setFrame(frame);
-    // Underlined brand-green attributed title — reads as a real text link.
+fn set_link_title(b: &NSButton, title: &str, color: Retained<NSColor>) {
     let font = NSFont::systemFontOfSize(12.0);
-    let green = color;
     let underline = NSNumber::numberWithInteger(NSUnderlineStyle::Single.0);
     let attrs: Retained<NSDictionary<NSString, AnyObject>> = unsafe {
         NSDictionary::from_slices(
@@ -1175,7 +1235,7 @@ fn link_btn_colored(
                 NSFontAttributeName,
             ],
             &[
-                &*green as &AnyObject,
+                &*color as &AnyObject,
                 &*underline as &AnyObject,
                 &*font as &AnyObject,
             ],
@@ -1189,6 +1249,22 @@ fn link_btn_colored(
         )
     };
     b.setAttributedTitle(&attributed);
+}
+
+fn link_btn_colored(
+    mtm: MainThreadMarker,
+    target: &StatusTarget,
+    title: &str,
+    action: Sel,
+    frame: NSRect,
+    color: Retained<NSColor>,
+) -> Retained<NSButton> {
+    let b = NSButton::new(mtm);
+    b.setBezelStyle(NSBezelStyle::AccessoryBar);
+    b.setBordered(false);
+    b.setControlSize(NSControlSize::Small);
+    b.setFrame(frame);
+    set_link_title(&b, title, color);
     unsafe {
         b.setTarget(Some(&*(target as *const StatusTarget as *const AnyObject)));
         b.setAction(Some(action));

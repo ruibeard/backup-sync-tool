@@ -295,6 +295,9 @@ const IDC_ACTIVITY_HDR: u16 = 215;
 const IDC_ACTIVITY_SUBHDR: u16 = 216;
 const IDC_PAIR_DEVICE: u16 = 217;
 const IDC_DISCONNECT_DEVICE: u16 = 224;
+const IDC_PAUSE_SYNC: u16 = 225;
+const PAUSE_BTN_W: i32 = 76;
+const PAUSE_BTN_GAP: i32 = 10;
 
 const WM_APP_LOG: u32 = WM_APP + 10;
 const WM_APP_CONNECTED: u32 = WM_APP + 11;
@@ -608,6 +611,7 @@ struct WndState {
     pair_id: u64,
     auth_failure_notified: bool,
     last_event_id: u64,
+    activity_epoch: u64,
     activity_rows: Vec<ActivityRow>,
     activity_show_empty: bool,
 }

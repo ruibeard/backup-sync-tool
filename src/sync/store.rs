@@ -185,9 +185,9 @@ impl FileStore {
     ) -> Result<(), String> {
         let result = (|| {
             let file = fs::File::create(dest_tmp)
-                .map_err(|e| format!("create {}: {e}", dest_tmp.display()))?;
+                .map_err(|e| format!("create temp file: {e}"))?;
             file.set_len(size)
-                .map_err(|e| format!("size {}: {e}", dest_tmp.display()))?;
+                .map_err(|e| format!("size temp file: {e}"))?;
             let parts: Vec<(u64, u64)> = (0..size)
                 .step_by(part_bytes as usize)
                 .map(|start| (start, (start + part_bytes).min(size) - 1))
@@ -287,14 +287,14 @@ fn write_all_at(file: &fs::File, mut buf: &[u8], mut offset: u64) -> std::io::Re
 
 /// MD5 and size of a file, streamed from disk.
 pub fn hash_file(path: &Path) -> Result<(String, u64), String> {
-    let file = fs::File::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
-    copy_hashed(file, std::io::sink()).map_err(|e| format!("read {}: {e}", path.display()))
+    let file = fs::File::open(path).map_err(|e| format!("open file: {e}"))?;
+    copy_hashed(file, std::io::sink()).map_err(|e| format!("read file: {e}"))
 }
 
 fn stream_to_file(reader: impl Read, dest: &Path, size: u64, md5_hex: &str) -> Result<(), String> {
-    let mut file = fs::File::create(dest).map_err(|e| format!("create {}: {e}", dest.display()))?;
-    let (got, written) = copy_hashed(reader, &mut file)
-        .map_err(|e| format!("file GET into {}: {e}", dest.display()))?;
+    let mut file = fs::File::create(dest).map_err(|e| format!("create temp file: {e}"))?;
+    let (got, written) =
+        copy_hashed(reader, &mut file).map_err(|e| format!("file GET: {e}"))?;
     file.sync_all().ok();
     if written != size {
         return Err(format!("size mismatch: got {written}, expected {size}"));

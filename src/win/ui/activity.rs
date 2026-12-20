@@ -419,7 +419,16 @@ unsafe fn activity_row_target(hwnd: HWND, idx: usize) -> Option<std::path::PathB
     Some(target)
 }
 
-/// Right-click on an activity row: "Show in Explorer" selects the file.
+/// Clear visible and persisted activity rows; leaves `logs/` untouched.
+unsafe fn clear_activity_ui(hwnd: HWND) {
+    let st = stmut(hwnd);
+    st.activity_rows.clear();
+    st.activity_show_empty = true;
+    let _ = st.app.send(crate::app::AppCommand::ClearActivity);
+    refresh_activity_listbox(hwnd);
+}
+
+/// Right-click on the activity list: "Show in Explorer" (for file rows) and "Clear Activity".
 unsafe fn on_activity_context_menu(hwnd: HWND, lp: LPARAM) -> LRESULT {
     let hlb = activity_list_hwnd(hwnd);
     let mut pt = POINT {
@@ -436,23 +445,36 @@ unsafe fn on_activity_context_menu(hwnd: HWND, lp: LPARAM) -> LRESULT {
         let packed = (client.x as u16 as u32) | ((client.y as u16 as u32) << 16);
         let hit = SendMessageW(hlb, LB_ITEMFROMPOINT, WPARAM(0), LPARAM(packed as isize)).0;
         if (hit >> 16) & 0xFFFF != 0 {
-            return LRESULT(0);
+            -1
+        } else {
+            let idx = hit & 0xFFFF;
+            SendMessageW(hlb, LB_SETCURSEL, WPARAM(idx as usize), LPARAM(0));
+            idx
         }
-        let idx = hit & 0xFFFF;
-        SendMessageW(hlb, LB_SETCURSEL, WPARAM(idx as usize), LPARAM(0));
-        idx
     };
-    if idx < 0 {
+    let target = if idx >= 0 {
+        activity_row_target(hwnd, idx as usize)
+    } else {
+        None
+    };
+    let has_rows = !stmut(hwnd).activity_rows.is_empty();
+    if target.is_none() && !has_rows {
         return LRESULT(0);
     }
-    let Some(target) = activity_row_target(hwnd, idx as usize) else {
-        return LRESULT(0);
-    };
     const ID_SHOW: u32 = 1;
+    const ID_CLEAR: u32 = 2;
     let Ok(menu) = CreatePopupMenu() else {
         return LRESULT(0);
     };
-    let _ = AppendMenuW(menu, MF_STRING, ID_SHOW as usize, w!("Show in Explorer"));
+    if target.is_some() {
+        let _ = AppendMenuW(menu, MF_STRING, ID_SHOW as usize, w!("Show in Explorer"));
+        if has_rows {
+            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+        }
+    }
+    if has_rows {
+        let _ = AppendMenuW(menu, MF_STRING, ID_CLEAR as usize, w!("Clear Activity"));
+    }
     let cmd = TrackPopupMenu(
         menu,
         TPM_RIGHTBUTTON | TPM_RETURNCMD,
@@ -464,20 +486,24 @@ unsafe fn on_activity_context_menu(hwnd: HWND, lp: LPARAM) -> LRESULT {
     );
     let _ = DestroyMenu(menu);
     if cmd.0 as u32 == ID_SHOW {
-        let path = target.to_string_lossy().to_string();
-        let args = if target.is_file() {
-            format!("/select,\"{path}\"")
-        } else {
-            format!("\"{path}\"")
-        };
-        let _ = windows::Win32::UI::Shell::ShellExecuteW(
-            Some(hwnd),
-            w!("open"),
-            w!("explorer.exe"),
-            &hstring(&args),
-            None,
-            SW_SHOWNORMAL,
-        );
+        if let Some(target) = target {
+            let path = target.to_string_lossy().to_string();
+            let args = if target.is_file() {
+                format!("/select,\"{path}\"")
+            } else {
+                format!("\"{path}\"")
+            };
+            let _ = windows::Win32::UI::Shell::ShellExecuteW(
+                Some(hwnd),
+                w!("open"),
+                w!("explorer.exe"),
+                &hstring(&args),
+                None,
+                SW_SHOWNORMAL,
+            );
+        }
+    } else if cmd.0 as u32 == ID_CLEAR {
+        clear_activity_ui(hwnd);
     }
     LRESULT(0)
 }

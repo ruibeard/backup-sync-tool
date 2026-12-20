@@ -122,6 +122,7 @@ unsafe fn on_create(hwnd: HWND) {
         pair_id: 0,
         auth_failure_notified: false,
         last_event_id: 0,
+        activity_epoch: 0,
         activity_rows: Vec::new(),
         activity_show_empty: true,
     });
@@ -882,61 +883,61 @@ unsafe fn layout_bridge_section(
             layout.browse_btn_w,
             BRIDGE_BTN_H,
         );
-        if paired {
-            place_btn(
-                hwnd,
-                hi,
-                IDC_PAIR_DEVICE,
-                pair_label,
-                M + layout.reconnect_btn_x,
-                layout.btn_y,
-                layout.reconnect_btn_w,
-                BRIDGE_BTN_H,
-            );
-            place_btn(
-                hwnd,
-                hi,
-                IDC_DISCONNECT_DEVICE,
-                "Disconnect",
-                M + layout.disconnect_btn_x,
-                layout.btn_y,
-                layout.disconnect_btn_w,
-                BRIDGE_BTN_H,
-            );
-            if pairing_active {
-                let _ = ShowWindow(GetDlgItem(hwnd, IDC_PAIR_DEVICE as i32), SW_HIDE);
-                let _ = ShowWindow(GetDlgItem(hwnd, IDC_DISCONNECT_DEVICE as i32), SW_HIDE);
-            }
-        } else {
-            place_btn(
-                hwnd,
-                hi,
-                IDC_PAIR_DEVICE,
-                pair_label,
-                M + layout.pair_btn_x,
-                layout.btn_y,
-                layout.pair_btn_w,
-                BRIDGE_BTN_H,
-            );
-            if pairing_active {
-                let _ = ShowWindow(GetDlgItem(hwnd, IDC_PAIR_DEVICE as i32), SW_HIDE);
-            }
-            let _ = ShowWindow(GetDlgItem(hwnd, IDC_DISCONNECT_DEVICE as i32), SW_HIDE);
-        }
     } else {
-        let choose_w = BRIDGE_PAIR_BTN_W;
+        let left_w = layout.left_path.right - layout.left_path.left;
+        let choose_w = BRIDGE_PAIR_BTN_W.min(left_w);
         place_btn(
             hwnd,
             hi,
             IDC_BROWSE_LOCAL,
             "Choose folder",
-            M + (inner_w - choose_w) / 2,
+            M + layout.left_path.left + (left_w - choose_w) / 2,
             layout.btn_y,
             choose_w,
             BRIDGE_BTN_H,
         );
         let _ = ShowWindow(GetDlgItem(hwnd, IDC_OPEN_LOCAL_FOLDER as i32), SW_HIDE);
-        let _ = ShowWindow(GetDlgItem(hwnd, IDC_PAIR_DEVICE as i32), SW_HIDE);
+    }
+
+    if paired {
+        place_btn(
+            hwnd,
+            hi,
+            IDC_PAIR_DEVICE,
+            pair_label,
+            M + layout.reconnect_btn_x,
+            layout.btn_y,
+            layout.reconnect_btn_w,
+            BRIDGE_BTN_H,
+        );
+        place_btn(
+            hwnd,
+            hi,
+            IDC_DISCONNECT_DEVICE,
+            "Disconnect",
+            M + layout.disconnect_btn_x,
+            layout.btn_y,
+            layout.disconnect_btn_w,
+            BRIDGE_BTN_H,
+        );
+        if pairing_active {
+            let _ = ShowWindow(GetDlgItem(hwnd, IDC_PAIR_DEVICE as i32), SW_HIDE);
+            let _ = ShowWindow(GetDlgItem(hwnd, IDC_DISCONNECT_DEVICE as i32), SW_HIDE);
+        }
+    } else {
+        place_btn(
+            hwnd,
+            hi,
+            IDC_PAIR_DEVICE,
+            pair_label,
+            M + layout.pair_btn_x,
+            layout.btn_y,
+            layout.pair_btn_w,
+            BRIDGE_BTN_H,
+        );
+        if pairing_active {
+            let _ = ShowWindow(GetDlgItem(hwnd, IDC_PAIR_DEVICE as i32), SW_HIDE);
+        }
         let _ = ShowWindow(GetDlgItem(hwnd, IDC_DISCONNECT_DEVICE as i32), SW_HIDE);
     }
 
@@ -949,9 +950,24 @@ unsafe fn layout_bridge_section(
             right: M + inner_w,
             bottom: y + sync_band_h(&*st),
         };
+        let pause_label = if cfg.sync_paused { "Resume" } else { "Pause" };
+        place_btn(
+            hwnd,
+            hi,
+            IDC_PAUSE_SYNC,
+            pause_label,
+            M + inner_w - PAUSE_BTN_W,
+            y - 1,
+            PAUSE_BTN_W,
+            SYNC_BAND_HEAD_H + 2,
+        );
         y += sync_band_h(&*st);
     } else {
         (*st).bridge_progress_rect = RECT::default();
+        let pause_hwnd = GetDlgItem(hwnd, IDC_PAUSE_SYNC as i32);
+        if !pause_hwnd.0.is_null() {
+            let _ = ShowWindow(pause_hwnd, SW_HIDE);
+        }
     }
 
     y += GAP;

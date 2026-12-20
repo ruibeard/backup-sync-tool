@@ -157,9 +157,9 @@ Engine behavior:
 **Strict feature parity**: Windows and macOS must always have the **exact same user-facing features** — only native UI chrome (Win32 vs AppKit) and OS-specific plumbing (DPAPI vs Keychain, `HKCU\...\Run` vs LaunchAgent, and Windows-only XD Software auto-detection) may differ. Never add a feature to only one OS or remove a control/checkbox from one OS without matching the other.
 
 - **Main window**:
-  - Header showing watch folder (clickable to open in Explorer/Finder, folder file count + total size `1,234 files · 2.3 GB`, and Change/Choose action) and server status (destination name, connected/connecting/offline/reconnect state, and connect/reconnect/disconnect actions).
-  - **Sync band**: one clean line while idle (`All synced` + `Last sync HH:MM`, **never** "100%" or a bar when done); progress bar, percentage, upload/download byte split & speed, and ETA while active or comparing hashes.
-  - **Activity list**: last 24 hours, newest first, one row per file with latest state, direction arrow (`↑`/`↓`/`→`/`✕`), and sync timestamp (`HH:MM` / `Yesterday HH:MM`); double-click opens file (or nearest existing parent folder), right-click reveals in Explorer/Finder.
+  - Header showing watch folder (clickable to open in Explorer/Finder — or folder picker when missing/unset — folder file count + total size `1,234 files · 2.3 GB`, and Change/Choose action; stale nonexistent paths are never shown) and server status (destination name, connected/connecting/offline/missing-folder/reconnect state, and connect/reconnect/disconnect actions — kept accessible even if the watch folder is missing).
+  - **Sync band**: one clean line while idle (`All synced` + `Last sync HH:MM`, **never** "100%" or a bar when done; `Watch folder not found` / `Offline, retrying…` / `Paused` when not synced); progress bar, percentage, upload/download byte split & speed, and ETA while active or comparing hashes; **Pause / Resume** button on the right whenever paired.
+  - **Activity list**: last 24 hours, newest first, one row per file with latest state, direction arrow (`↑`/`↓`/`→`/`✕`), and sync timestamp (`HH:MM` / `Yesterday HH:MM`); auto-clears on Disconnect (leaving just `Disconnected from <name>.`) and on watch-folder change (diagnostic `logs/` stay untouched); double-click opens file (or nearest existing parent folder), right-click reveals in Explorer/Finder or runs **Clear Activity**.
   - **Footer**: **Start with Windows** / **Start at Login** and **Auto-update** checkboxes in the bottom bar on both Windows and macOS, followed by version, GitHub link, **Update** button (shown when a newer release exists), and author link.
 - **Tray / menu bar**:
   - Closing main window hides to tray/menu bar; clicking/double-clicking tray icon reopens it.
@@ -168,7 +168,7 @@ Engine behavior:
   - **Disconnect** (when paired): Windows main window **Disconnect** button + tray menu **Disconnect...**; macOS status window `⋯` menu → **Disconnect…** + tray menu **Advanced → Disconnect Server…**.
   - **macOS tray menu** (right-click): aligned grid with header (app icon + status + pause/play toggle), clickable folder row, last 10 finished files (click reveals in Finder), **Advanced** submenu (`Start at Login`, `Auto-update`, `Control plane URL…`, `Open Logs`, `Disconnect Server…`), and `Quit`.
 - **Auto-start & Auto-update**:
-  - `start_with_windows` defaults to `true` and is synced to the OS on launch and on toggle (Windows: `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\BackupSyncTool` with `--background`; macOS: `~/Library/LaunchAgents/cam.rui.backupsynctool.plist` with `--daemon`).
+  - `start_with_windows` defaults to `true` and is synced to the OS on launch and on toggle (Windows: `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\BackupSyncTool` with `--background`; macOS: `~/Library/LaunchAgents/cam.rui.backupsynctool.plist` with `--background`).
   - `auto_update` defaults to `true`: checks GitHub latest release on launch, downloads and replaces the desktop bundle automatically when enabled, or shows the **Update** button when disabled.
   - Routine notices go to activity + `logs/` (never blocking MessageBoxes for routine notices; confirmation dialogs only for destructive/restart actions like Disconnect or Update).
 

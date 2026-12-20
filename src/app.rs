@@ -256,6 +256,8 @@ pub struct AppSnapshot {
     /// Activity lines, oldest first, each with the Unix time it arrived.
     pub activity: VecDeque<(u64, String)>,
     pub last_event_id: u64,
+    /// Incremented whenever activity is cleared (Disconnect, folder change, or Clear Activity).
+    pub activity_epoch: u64,
     /// Unix time the folder was last seen fully in sync; 0 = not yet.
     pub synced_at: u64,
     /// Total size of the synced folder, from the engine's last round.
@@ -373,6 +375,7 @@ impl Default for AppSnapshot {
             transfer: Transfer::default(),
             activity: VecDeque::new(),
             last_event_id: 0,
+            activity_epoch: 0,
             synced_at: 0,
             folder_bytes: 0,
         }
@@ -396,9 +399,13 @@ pub enum AppCommand {
     },
     CancelPairing,
     EngineStarting,
-    /// Update work phase after the in-process file sync engine starts or settles.
-    #[cfg_attr(windows, allow(dead_code))] // macOS shell only
-    Work(WorkState),
+    /// User paused sync: stop work without faking a completed sync or connection.
+    Paused,
+    /// Clear the user-visible activity list (both in-memory and persisted `activity.log`).
+    ClearActivity,
+    /// Barrier: replies once all prior commands have been reduced and persisted.
+    #[cfg_attr(windows, allow(dead_code))] // macOS shell synchronous refresh
+    Flush(Sender<()>),
     EngineStatus {
         connected: bool,
         folder_state: String,
@@ -441,6 +448,15 @@ impl AppHandle {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone()
     }
+
+    /// Block briefly until all previously sent commands have been applied to `snapshot`.
+    #[cfg_attr(windows, allow(dead_code))] // macOS shell synchronous refresh
+    pub fn flush(&self) {
+        let (tx, rx) = mpsc::channel();
+        if self.commands.send(AppCommand::Flush(tx)).is_ok() {
+            let _ = rx.recv_timeout(std::time::Duration::from_millis(250));
+        }
+    }
 }
 
 pub struct AppController;
@@ -473,9 +489,17 @@ fn run_controller(
     events: Sender<AppEvent>,
 ) {
     while let Ok(command) = commands.recv() {
+        if let AppCommand::Flush(tx) = command {
+            let _ = tx.send(());
+            continue;
+        }
         let shutdown = matches!(command, AppCommand::Shutdown);
         let before = state.last_event_id;
+        let before_epoch = state.activity_epoch;
         reduce(&mut state, command, &events);
+        if state.activity_epoch != before_epoch {
+            crate::activity_log::clear();
+        }
         if state.last_event_id != before {
             if let Some((at, line)) = state.activity.back() {
                 if crate::activity_log::is_finished(line) {
@@ -494,9 +518,24 @@ fn run_controller(
     }
 }
 
+fn clear_activity(state: &mut AppSnapshot) {
+    state.activity.clear();
+    state.activity_epoch = state.activity_epoch.wrapping_add(1);
+}
+
 fn reduce(state: &mut AppSnapshot, command: AppCommand, events: &Sender<AppEvent>) {
     match command {
-        AppCommand::SetWatchFolder(path) => state.watch_folder = Some(path),
+        AppCommand::SetWatchFolder(path) => {
+            let changed = state.watch_folder.as_ref().is_some_and(|prev| prev != &path);
+            state.watch_folder = Some(path);
+            if changed {
+                clear_activity(state);
+                state.local_files = 0;
+                state.global_files = 0;
+                state.folder_bytes = 0;
+                state.synced_at = 0;
+            }
+        }
         AppCommand::SetPairApiBase(api_base) => state.pair_api_base = api_base,
         AppCommand::Connect => {
             state.connection = ConnectionState::Connecting;
@@ -534,15 +573,14 @@ fn reduce(state: &mut AppSnapshot, command: AppCommand, events: &Sender<AppEvent
             state.connection = ConnectionState::Connecting;
             state.work = WorkState::Scanning;
         }
-        AppCommand::Work(work) => {
-            let was = state.work.clone();
-            state.work = work;
-            if state.work == WorkState::Idle {
-                state.connection = ConnectionState::Connected;
-                state.hub_connected = true;
-                state.pairing = PairingState::Idle;
-            }
-            mark_synced(state, was);
+        AppCommand::Paused => {
+            state.work = WorkState::Idle;
+            state.need_files = 0;
+            state.need_bytes = 0;
+            state.transfer = Transfer::default();
+        }
+        AppCommand::ClearActivity => {
+            clear_activity(state);
         }
         AppCommand::EngineStatus {
             connected,
@@ -606,8 +644,9 @@ fn reduce(state: &mut AppSnapshot, command: AppCommand, events: &Sender<AppEvent
             state.transfer = Transfer::default();
             state.synced_at = 0;
             state.folder_bytes = 0;
+            clear_activity(state);
         }
-        AppCommand::Shutdown => {}
+        AppCommand::Shutdown | AppCommand::Flush(_) => {}
     }
 }
 
@@ -733,5 +772,59 @@ mod tests {
         assert_eq!(state.need_files, 0);
         assert_eq!(state.synced_at, 0);
         assert_eq!(state.folder_bytes, 0);
+        assert!(state.activity.is_empty());
+        assert_eq!(state.activity_epoch, 1);
+    }
+
+    #[test]
+    fn paused_stops_work_without_faking_connected_or_synced_at() {
+        let mut state = AppSnapshot {
+            connection: ConnectionState::Disconnected,
+            work: WorkState::Syncing,
+            hub_connected: false,
+            need_files: 4,
+            need_bytes: 2048,
+            synced_at: 0,
+            ..AppSnapshot::default()
+        };
+        reduce(&mut state, AppCommand::Paused, &mpsc::channel().0);
+        assert_eq!(state.work, WorkState::Idle);
+        assert_eq!(state.connection, ConnectionState::Disconnected);
+        assert!(!state.hub_connected);
+        assert_eq!(state.need_files, 0);
+        assert_eq!(state.need_bytes, 0);
+        assert_eq!(state.synced_at, 0);
+    }
+
+    #[test]
+    fn clear_activity_and_watch_folder_change_bump_epoch() {
+        let mut state = AppSnapshot {
+            watch_folder: Some(PathBuf::from("/tmp/a")),
+            local_files: 10,
+            folder_bytes: 500,
+            synced_at: 99,
+            ..AppSnapshot::default()
+        };
+        let tx = mpsc::channel().0;
+        reduce(&mut state, AppCommand::Activity("Uploaded foo.txt".into()), &tx);
+        assert_eq!(state.activity.len(), 1);
+        assert_eq!(state.activity_epoch, 0);
+
+        reduce(&mut state, AppCommand::ClearActivity, &tx);
+        assert!(state.activity.is_empty());
+        assert_eq!(state.activity_epoch, 1);
+
+        reduce(&mut state, AppCommand::Activity("Uploaded bar.txt".into()), &tx);
+        reduce(&mut state, AppCommand::SetWatchFolder(PathBuf::from("/tmp/a")), &tx);
+        // Same path does not clear
+        assert_eq!(state.activity.len(), 1);
+        assert_eq!(state.activity_epoch, 1);
+
+        reduce(&mut state, AppCommand::SetWatchFolder(PathBuf::from("/tmp/b")), &tx);
+        assert!(state.activity.is_empty());
+        assert_eq!(state.activity_epoch, 2);
+        assert_eq!(state.local_files, 0);
+        assert_eq!(state.folder_bytes, 0);
+        assert_eq!(state.synced_at, 0);
     }
 }

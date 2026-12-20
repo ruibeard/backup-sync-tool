@@ -14,6 +14,7 @@ unsafe fn update_bridge_display(hwnd: HWND) {
     let is_checking = st.sync_status_state == UiSyncState::Checking as usize;
     let is_syncing = st.sync_status_state == UiSyncState::Syncing as usize;
 
+    let folder_missing = st.app.snapshot().folder_state == "missing_folder";
     st.bridge_conn_ok = paired && st.connected && !auth_fail;
     // The name sits above; this line says how the link is (as on macOS).
     st.bridge_conn_label = if !paired {
@@ -24,20 +25,24 @@ unsafe fn update_bridge_display(hwnd: HWND) {
         "Connected".to_string()
     } else if st.connecting {
         "Connecting...".to_string()
+    } else if folder_missing {
+        "Watch folder not found".to_string()
     } else {
         "Offline, retrying...".to_string()
     };
 
     st.bridge_sync_head = if st.config.sync_paused {
-        "Sync paused".to_string()
+        "Paused".to_string()
     } else if auth_fail && !is_syncing && !is_checking {
-        "Sync paused".to_string()
+        "Reconnect required".to_string()
     } else if !paired {
         "Not syncing".to_string()
     } else if is_syncing {
         "Syncing".to_string()
     } else if is_checking {
         "Checking".to_string()
+    } else if !st.bridge_conn_ok && !st.connecting {
+        st.bridge_conn_label.clone()
     } else {
         "All synced".to_string()
     };
@@ -175,7 +180,13 @@ unsafe fn toggle_pause(hwnd: HWND) {
     if let Err(err) = restart_sync_engine(hwnd) {
         logs::append(&format!("Sync start failed: {err}"));
     }
+    let pause_hwnd = GetDlgItem(hwnd, IDC_PAUSE_SYNC as i32);
+    if !pause_hwnd.0.is_null() {
+        let _ = SetWindowTextW(pause_hwnd, &hstring(if paused { "Resume" } else { "Pause" }));
+        let _ = InvalidateRect(pause_hwnd, None, TRUE);
+    }
     update_bridge_display(hwnd);
+    layout_main(hwnd);
 }
 
 /// Start/restart the in-process file sync engine for the Windows UI.
@@ -191,6 +202,7 @@ unsafe fn restart_sync_engine(hwnd: HWND) -> std::result::Result<(), String> {
         let st = stmut(hwnd);
         st.sync_status_text = "Paused".into();
         st.sync_status_state = UiSyncState::Idle as usize;
+        let _ = st.app.send(crate::app::AppCommand::Paused);
         let _ = KillTimer(hwnd, IDT_SYNC_ANIM);
         set_tray_idle(hwnd);
         logs::append("Sync not started: paused.");

@@ -29,16 +29,31 @@ unsafe fn on_app_snapshot(hwnd: HWND, lp: LPARAM) -> LRESULT {
             UiSyncState::Syncing => format!("Syncing {} file(s)...", snapshot.need_files),
             UiSyncState::Idle if snapshot.hub_connected => "All synced".into(),
             _ if st.connecting => "Connecting...".into(),
+            UiSyncState::Idle if snapshot.folder_state == "missing_folder" => {
+                "Watch folder not found".into()
+            }
             UiSyncState::Idle => "Offline, retrying...".into(),
         };
+        let cleared = snapshot.activity_epoch != st.activity_epoch;
+        if cleared {
+            st.activity_epoch = snapshot.activity_epoch;
+            st.activity_rows.clear();
+            st.activity_show_empty = true;
+            st.last_event_id = snapshot
+                .last_event_id
+                .saturating_sub(snapshot.activity.len() as u64);
+        }
         // Every line added since the last snapshot, oldest first.
         let fresh = snapshot.last_event_id.saturating_sub(st.last_event_id) as usize;
         let skip = snapshot.activity.len().saturating_sub(fresh);
         let activity: Vec<(u64, String)> = snapshot.activity.iter().skip(skip).cloned().collect();
         st.last_event_id = st.last_event_id.max(snapshot.last_event_id);
-        (activity, (st.sync_progress_done, st.sync_progress_total, 0))
+        (cleared, activity)
     };
-    for (at, line) in &new_activity.0 {
+    if new_activity.0 && new_activity.1.is_empty() {
+        refresh_activity_listbox(hwnd);
+    }
+    for (at, line) in &new_activity.1 {
         apply_activity_log(hwnd, *at, line);
     }
     if state == UiSyncState::Checking || state == UiSyncState::Syncing {

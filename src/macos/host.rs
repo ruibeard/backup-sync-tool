@@ -88,6 +88,7 @@ impl SyncHost {
         self.config.watch_folder = path.display().to_string();
         config::save(&self.config).map_err(|error| format!("save config: {error}"))?;
         let _ = self.app.send(AppCommand::SetWatchFolder(path.clone()));
+        self.app.flush();
         logs::append(&format!("Watch folder set: {}", path.display()));
         if self.is_configured() {
             self.restart_sync()?;
@@ -123,7 +124,13 @@ impl SyncHost {
         let msg = config::disconnect_status_message(&previous);
         logs::append(&msg);
         let _ = self.app.send(AppCommand::Activity(format!("! {msg}")));
+        self.app.flush();
         Ok(previous)
+    }
+
+    pub fn clear_activity(&self) {
+        let _ = self.app.send(AppCommand::ClearActivity);
+        self.app.flush();
     }
 
     pub fn is_paused(&self) -> bool {
@@ -141,7 +148,8 @@ impl SyncHost {
         });
         if paused {
             self.stop_sync();
-            let _ = self.app.send(AppCommand::Work(crate::app::WorkState::Idle));
+            let _ = self.app.send(AppCommand::Paused);
+            self.app.flush();
             Ok(())
         } else {
             self.restart_sync()

@@ -52,6 +52,7 @@ unsafe fn on_command(hwnd: HWND, wp: WPARAM) -> LRESULT {
         IDC_GITHUB => do_open_repo(hwnd),
         IDC_PAIR_DEVICE => do_pair_device(hwnd),
         IDC_DISCONNECT_DEVICE => do_disconnect_device(hwnd),
+        IDC_PAUSE_SYNC => toggle_pause(hwnd),
         _ => {}
     }
     LRESULT(0)
@@ -107,6 +108,11 @@ unsafe fn do_disconnect_device(hwnd: HWND) {
         st.detected_customer = None;
         let _ = KillTimer(hwnd, IDT_SYNC_ANIM);
         let _ = st.app.send(crate::app::AppCommand::Disconnected);
+        let msg = crate::config::disconnect_status_message(&customer);
+        logs::append(&msg);
+        let _ = st
+            .app
+            .send(crate::app::AppCommand::Activity(format!("! {msg}")));
         st.config.watch_folder.clone()
     };
 
@@ -115,7 +121,6 @@ unsafe fn do_disconnect_device(hwnd: HWND) {
     restore_pair_idle_controls(hwnd);
     apply_server_readonly(hwnd);
     update_bridge_display(hwnd);
-    notify_user(hwnd, &crate::config::disconnect_status_message(&customer));
 }
 
 unsafe fn apply_pairing_folder_hint(hwnd: HWND, watch_folder: &str) {
@@ -205,7 +210,10 @@ unsafe fn browse_local(hwnd: HWND, persist_after_select: bool) -> bool {
                 } else if let Err(err) = crate::config::save(&stmut(hwnd).config) {
                     notify_user_status(hwnd, &format!("Save error: {err}"));
                 } else {
-                    notify_user(hwnd, "Backup folder selected.");
+                    logs::append("Backup folder selected.");
+                    let _ = stmut(hwnd)
+                        .app
+                        .send(crate::app::AppCommand::Activity("! Backup folder selected.".into()));
                 }
             }
         }
@@ -217,12 +225,8 @@ unsafe fn browse_local(hwnd: HWND, persist_after_select: bool) -> bool {
 unsafe fn do_open_local_folder(hwnd: HWND) {
     let folder = gettext(hwnd, IDC_WATCH_FOLDER);
     let folder = folder.trim();
-    if folder.is_empty() {
-        notify_user(hwnd, "Origin folder is empty.");
-        return;
-    }
-    if !Path::new(folder).is_dir() {
-        notify_user(hwnd, "Origin folder does not exist.");
+    if !watch_folder_is_valid(folder) {
+        browse_local(hwnd, true);
         return;
     }
     let _ = windows::Win32::UI::Shell::ShellExecuteW(

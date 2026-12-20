@@ -236,16 +236,9 @@ unsafe fn draw_sync_bridge(hdc: HDC, br: &RECT, st: &WndState) {
         DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX,
     );
     let app = st.app.snapshot();
-    if !st.config.watch_folder.trim().is_empty() && !watch_folder_is_valid(&st.config.watch_folder)
+    if watch_folder_is_valid(&st.config.watch_folder)
+        && (app.local_files > 0 || app.folder_bytes > 0)
     {
-        SetTextColor(hdc, COLORREF(C_BRIDGE_CONN_FAIL));
-        draw_text_w(
-            hdc,
-            &left_size,
-            "Folder not found",
-            DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX,
-        );
-    } else if app.local_files > 0 || app.folder_bytes > 0 {
         SetTextColor(hdc, COLORREF(C_STATUS_MUTED));
         draw_text_w(
             hdc,
@@ -336,7 +329,7 @@ unsafe fn draw_sync_band(hdc: HDC, rc: &RECT, st: &WndState) {
     let row1 = RECT {
         left: rc.left,
         top: rc.top,
-        right: rc.right,
+        right: (rc.right - PAUSE_BTN_W - PAUSE_BTN_GAP).max(rc.left),
         bottom: rc.top + SYNC_BAND_HEAD_H,
     };
     let of_h = SelectObject(hdc, st.hfont_b);

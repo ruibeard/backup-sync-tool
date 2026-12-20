@@ -1,4 +1,4 @@
-//! macOS entry — menubar (default) or `--daemon` for LaunchAgent.
+//! macOS entry — menubar (default), `--background` for LaunchAgent, or `--daemon` headless.
 
 mod brand;
 mod host;
@@ -19,15 +19,17 @@ pub fn run() {
     let version = env!("CARGO_PKG_VERSION");
     let args: Vec<String> = std::env::args().skip(1).collect();
     let daemon = args.iter().any(|a| a == "--daemon" || a == "-d");
+    let background = args.iter().any(|a| a == "--background");
     if args.iter().any(|a| a == "--help" || a == "-h") {
         println!("Backup Sync Tool v{version} (macOS)");
-        println!("  backupsynctool           Menu bar app (default)");
-        println!("  backupsynctool --daemon  Background sync (LaunchAgent)");
+        println!("  backupsynctool              Menu bar app (default)");
+        println!("  backupsynctool --background Menu bar app, start hidden (LaunchAgent)");
+        println!("  backupsynctool --daemon     Headless background sync");
         return;
     }
 
     let _ = logs::ensure_logs_dir();
-    let mode = if daemon {
+    let mode = if daemon || background {
         AcquireMode::Strict
     } else {
         AcquireMode::Takeover
@@ -49,11 +51,15 @@ pub fn run() {
     }
 
     println!("Backup Sync Tool v{version} — menu bar icon (top right)");
-    logs::append("macOS menubar started");
+    logs::append(if background {
+        "macOS menubar started (--background)"
+    } else {
+        "macOS menubar started"
+    });
     // Never `open` this binary — macOS opens Terminal.app for raw executables.
     // NSApp::run never returns on Quit.
     std::mem::forget(guard);
-    menubar::run();
+    menubar::run(background);
 }
 
 fn run_daemon() {

@@ -9,11 +9,11 @@ use crate::macos::status_window::{self, StatusAction, StatusSnapshot};
 use crate::updater::{self, CheckResult};
 use dispatch::Queue;
 use objc2::rc::Retained;
-use objc2::runtime::AnyObject;
+use objc2::runtime::{AnyObject, ProtocolObject};
 use objc2::{define_class, msg_send, sel, MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{
-    NSApplication, NSApplicationActivationPolicy, NSButton, NSColor, NSFont, NSImage, NSImageView, NSMenu,
-    NSMenuItem, NSTextField, NSView,
+    NSApplication, NSApplicationActivationPolicy, NSApplicationDelegate, NSButton, NSColor, NSFont,
+    NSImage, NSImageView, NSMenu, NSMenuItem, NSTextField, NSView,
 };
 use objc2::DefinedClass;
 use objc2_foundation::{NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString};
@@ -96,6 +96,16 @@ define_class!(
             if let Some(mtm) = MainThreadMarker::new() {
                 NSApplication::sharedApplication(mtm).terminate(None);
             }
+        }
+    }
+
+    unsafe impl NSApplicationDelegate for MenuTarget {
+        /// Double-clicking the app bundle / Spotlight while already running
+        /// (including `--background` LaunchAgent) brings up the main window.
+        #[unsafe(method(applicationShouldHandleReopen:hasVisibleWindows:))]
+        fn application_should_handle_reopen(&self, _app: &NSApplication, _flag: bool) -> bool {
+            with_shared(open_main_window);
+            true
         }
     }
 );
@@ -184,7 +194,8 @@ fn install_main_menu(mtm: MainThreadMarker) {
     main_menu.addItem(&file_item);
 
     app.setMainMenu(Some(&main_menu));
-    // Keep menu target alive for the process lifetime.
+    app.setDelegate(Some(ProtocolObject::from_ref(&*target)));
+    // Keep menu & app delegate target alive for the process lifetime.
     std::mem::forget(target);
 }
 
@@ -224,7 +235,7 @@ struct Shared {
 }
 
 /// Run accessory menu-bar app (icon in the macOS status bar). Blocks until Quit.
-pub fn run() {
+pub fn run(start_minimized: bool) {
     let mtm = MainThreadMarker::new().expect("menubar must run on main thread");
     let app = NSApplication::sharedApplication(mtm);
     app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
@@ -341,7 +352,9 @@ pub fn run() {
 
     logs::append("macOS menubar started (status icon)");
     eprintln!("Menu bar icon is live — look at the top-right of the screen.");
-    open_main_window(&shared);
+    if !start_minimized {
+        open_main_window(&shared);
+    }
     app.run();
 }
 
@@ -380,6 +393,9 @@ fn snapshot_from(host: &SyncHost, update_available: bool) -> StatusSnapshot {
         crate::app::ConnectionState::ReconnectRequired { .. } => "Reconnect required".into(),
         crate::app::ConnectionState::Connecting => "Connecting…".into(),
         crate::app::ConnectionState::Connected => "Connected".into(),
+        crate::app::ConnectionState::Disconnected if app.folder_state == "missing_folder" => {
+            "Watch folder not found".into()
+        }
         crate::app::ConnectionState::Disconnected if paired => "Offline, retrying…".into(),
         crate::app::ConnectionState::Disconnected => "Not connected".into(),
     };
@@ -438,6 +454,13 @@ fn open_main_window(shared: &Shared) {
         StatusAction::ChooseWatch => start_set_watch(&shared_cb),
         StatusAction::Pair => start_pair(&shared_cb),
         StatusAction::Disconnect => start_disconnect(&shared_cb),
+        StatusAction::TogglePause => toggle_pause(&shared_cb),
+        StatusAction::ClearActivity => {
+            if let Ok(h) = shared_cb.host.lock() {
+                h.clear_activity();
+            }
+            refresh_status_window(&shared_cb);
+        }
         StatusAction::ToggleLogin => {
             do_toggle_login(&shared_cb);
             refresh_status_window(&shared_cb);
@@ -469,13 +492,15 @@ fn do_open_logs() {
 }
 
 fn do_open_finder(shared: &Shared) {
-    if let Ok(h) = shared.host.lock() {
-        let path = h.config.watch_folder.clone();
-        if !path.trim().is_empty() {
-            let _ = std::process::Command::new("open").arg(&path).status();
-        } else {
-            tip(&shared.tray, "No watch folder set");
-        }
+    let path = shared
+        .host
+        .lock()
+        .map(|h| h.config.watch_folder.clone())
+        .unwrap_or_default();
+    if config::watch_folder_is_valid(&path) {
+        let _ = std::process::Command::new("open").arg(path.trim()).status();
+    } else {
+        start_set_watch(shared);
     }
 }
 
@@ -1253,13 +1278,17 @@ fn show_tray_menu() {
     menu.addItem(&NSMenuItem::separatorItem(mtm));
 
     let folder = snap.watch_folder.trim();
-    if !folder.is_empty() {
+    if config::watch_folder_is_valid(folder) {
         let name = std::path::Path::new(folder)
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| folder.to_string());
         let item = row_item(mtm, symbol("folder"), &name, None, RowAction::OpenFolder);
         item.setToolTip(Some(&NSString::from_str(folder)));
+        menu.addItem(&item);
+        menu.addItem(&NSMenuItem::separatorItem(mtm));
+    } else {
+        let item = row_item(mtm, symbol("folder"), "Choose Folder…", None, RowAction::OpenFolder);
         menu.addItem(&item);
         menu.addItem(&NSMenuItem::separatorItem(mtm));
     }

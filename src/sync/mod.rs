@@ -327,9 +327,14 @@ fn run_loop(cfg: Config, stop: Arc<AtomicBool>, mut reporter: Reporter) {
             }
             Err(err) => {
                 logs::append(&format!("sync: round failed: {err}"));
+                let folder_state = if !ctx.root.is_dir() {
+                    "missing_folder"
+                } else {
+                    "offline"
+                };
                 reporter.status(
                     false,
-                    "offline",
+                    folder_state,
                     state.files.len(),
                     0,
                     0,
@@ -490,7 +495,7 @@ fn sync_round(
 ) -> Result<Outcome, ApiError> {
     let mut out = Outcome::default();
     if !ctx.root.is_dir() {
-        return Ok(out);
+        return Err(ApiError::Other("watch folder not found".into()));
     }
     let ignore = ignore::Ignore::load(&ctx.root);
     // Ignored paths drop out of the state too, so they are never deleted.
@@ -2370,5 +2375,33 @@ mod tests {
 
         let _ = fs::remove_dir_all(&a.root);
         let _ = fs::remove_dir_all(&b.root);
+    }
+
+    #[test]
+    fn missing_watch_folder_fails_round() {
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut reporter = Reporter::new(tx);
+        let stop = AtomicBool::new(false);
+        let missing = std::env::temp_dir().join(format!(
+            "bst-missing-watch-folder-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&missing);
+        let ctx = Ctx {
+            root: missing,
+            api: SyncApiClient::new("http://127.0.0.1:1", "unused"),
+            store: FileStore::new(),
+            oversize_logged: Mutex::new(HashSet::new()),
+            stop: &stop,
+            files_done: AtomicU64::new(0),
+            up_skipped: AtomicU64::new(0),
+            move_failed: Mutex::new(HashSet::new()),
+            backup: AtomicBool::new(false),
+        };
+        let mut st = SyncState::default();
+        let err = sync_round(&ctx, &mut st, true, &mut reporter)
+            .err()
+            .expect("missing watch folder must return Err");
+        assert!(err.to_string().contains("watch folder not found"), "got {err}");
     }
 }
