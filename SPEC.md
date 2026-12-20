@@ -4,7 +4,7 @@
 
 Greenfield product. There is no old data and no old client to keep compatible.
 
-Branches: `main` (both repos) is the legacy WebDAV production build and stays untouched. This product lives on `live-sync` in `backup-sync-tool` and `box-rui-cam`. `box-rui-cam` `live-sync` deploys to production (`backup.rui.cam`) through Forge, so every push there is a production deploy. Target: one Laravel site, `box.rui.cam` (with `backup.rui.cam` as an alias, so every app version reaches it). Backup folders are on branch `backup-folders` in both repos until merged; that app build defaults to `box.rui.cam`, so it ships only after Forge serves `box.rui.cam` from this site.
+Branches: in `backup-sync-tool`, active development happens on `main` (`old-main` holds the legacy WebDAV production build and stays untouched; `pre-backup-folders` tags `f74de3f` / `v2026.1.8`). In `box-rui-cam`, `live-sync` deploys to production (`box.rui.cam` / `backup.rui.cam`) through Forge, so every push there is a production deploy.
 
 ## Product decisions (locked 2026-07-20)
 

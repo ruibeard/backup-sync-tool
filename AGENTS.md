@@ -2,7 +2,7 @@
 
 Docs: `SPEC.md` = technical contract + platform checklists. `README.md` = short GitHub summary. **Do not add more markdown** for product/behavior — edit `SPEC.md`. Leave `license-inspector/` alone (unrelated tooling).
 
-Status and roadmap: `SPEC.md` → **Implementation status**. Work happens on branch `live-sync`; `main` is the legacy WebDAV production build — do not touch it.
+Status and roadmap: `SPEC.md` → **Implementation status**. Work happens on `main`; `old-main` is the legacy WebDAV production build — do not touch it.
 
 ## Architecture (live sync)
 
@@ -81,7 +81,7 @@ Never launch from `target/debug` or `target/release`. Confirm: 0 errors · proce
 
 ## Release
 
-`./build-macos.sh` / `.\build-windows.ps1` for cycles; `./release.sh` for `vX.Y.Z` (always ships Windows and Mac together in one GitHub release, marked **Latest**, never pre-release). Do not force-move tags unless repairing.
+`./build-macos.sh` / `.\build-windows.ps1` for dev cycles. Not on every WIP commit/push, **but once a change to the tool is validated (compiled, tested, and verified working on macOS and Windows), commit, push, and run `./release.sh` to ship a new `vX.Y.Z` release**. `./release.sh` always ships Windows and Mac together in one GitHub release, marked **Latest**, never pre-release. Do not force-move tags unless repairing.
 
 ## Win32 Gotchas
 
