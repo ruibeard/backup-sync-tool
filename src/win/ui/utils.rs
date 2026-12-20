@@ -105,11 +105,10 @@ unsafe fn update_pair_button_enabled(hwnd: HWND) {
         return;
     }
     let st = stmut(hwnd);
-    let enabled = watch_folder_is_valid(&st.config.watch_folder);
     let pairing_active = st.pair_cancel.is_some();
-    let show_pair = enabled && !pairing_active;
+    let show_pair = !pairing_active;
     let _ = ShowWindow(pair_hwnd, if show_pair { SW_SHOW } else { SW_HIDE });
-    let _ = EnableWindow(pair_hwnd, enabled);
+    let _ = EnableWindow(pair_hwnd, show_pair);
     let _ = InvalidateRect(pair_hwnd, None, TRUE);
 
     let disc_hwnd = GetDlgItem(hwnd, IDC_DISCONNECT_DEVICE as i32);

@@ -266,13 +266,13 @@ unsafe fn do_pair_device(hwnd: HWND) {
         }
     }
     if !watch_folder_is_valid(&stmut(hwnd).config.watch_folder) {
-        update_pair_button_enabled(hwnd);
-        notify_user_status(
-            hwnd,
-            "Choose a valid backup folder on this PC before connecting the server.",
-        );
-        let _ = SetForegroundWindow(hwnd);
-        return;
+        if !browse_local(hwnd, true) {
+            return;
+        }
+        read_ctrls(hwnd, stmut(hwnd));
+        if !watch_folder_is_valid(&stmut(hwnd).config.watch_folder) {
+            return;
+        }
     }
     let st = stmut(hwnd);
     st.app.send(crate::app::AppCommand::Connect).ok();

@@ -632,7 +632,36 @@ fn start_pair(shared: &Shared) {
     set_icon(&shared.tray, &shared.icons, IconKind::Syncing);
     tip(&shared.tray, "Pairing…");
     logs::append("menubar: Pair Device clicked");
-    thread::spawn(move || loop {
+    thread::spawn(move || {
+        // If no valid watch folder exists yet, open the folder picker directly
+        // and continue straight into pairing once a folder is chosen.
+        let needs_folder = shared
+            .host
+            .lock()
+            .map(|h| !config::watch_folder_is_valid(&h.config.watch_folder))
+            .unwrap_or(false);
+        if needs_folder {
+            tip(&shared.tray, "Choose a folder to sync…");
+            let Some(path) = notify::pick_folder("Choose folder to sync") else {
+                logs::append("menubar: pair cancelled at folder picker");
+                shared.busy.store(false, Ordering::SeqCst);
+                apply_status(&shared);
+                return;
+            };
+            let set_res = shared
+                .host
+                .lock()
+                .map_err(|_| "host lock poisoned".to_string())
+                .and_then(|mut host| host.set_watch_folder(path));
+            if let Err(err) = set_res {
+                notify::pair_failed(&err);
+                shared.busy.store(false, Ordering::SeqCst);
+                apply_status(&shared);
+                return;
+            }
+            refresh_status_window(&shared);
+        }
+        loop {
         match run_pair_attempt(&shared) {
             PairAttempt::Complete => {
                 notify::pair_finished();
@@ -685,16 +714,13 @@ fn start_pair(shared: &Shared) {
                 if let Ok(host) = shared.host.lock() {
                     host.pairing_failed(err.clone(), true);
                 }
-                if err.contains("watch folder") {
-                    notify::pair_watch_folder_required();
-                } else {
-                    notify::pair_failed(&err);
-                }
+                notify::pair_failed(&err);
                 tip(&shared.tray, &format!("Pair failed: {err}"));
                 set_icon(&shared.tray, &shared.icons, IconKind::Idle);
                 shared.busy.store(false, Ordering::SeqCst);
                 break;
             }
+        }
         }
     });
 }

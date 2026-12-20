@@ -574,20 +574,50 @@ fn paint(ui: &Widgets, s: &StatusSnapshot) {
     set_text(&ui.watch, watch);
     ui.watch.setToolTip(Some(&NSString::from_str(watch)));
     // The real Finder icon of the folder (custom icons too); fall back to a
-    // real folder icon if the configured path does not exist yet on disk.
-    if *ui.folder_path.borrow() != s.watch_folder {
-        *ui.folder_path.borrow_mut() = s.watch_folder.clone();
-        let trimmed = s.watch_folder.trim();
-        let path = if !trimmed.is_empty() && std::path::Path::new(trimmed).is_dir() {
-            trimmed
+    // generic folder icon when unset or missing on disk.
+    let trimmed = s.watch_folder.trim();
+    let folder_exists = !trimmed.is_empty() && std::path::Path::new(trimmed).is_dir();
+    let folder_missing = !trimmed.is_empty() && !folder_exists;
+    let icon_key = format!("{}|{}", s.watch_folder, folder_exists);
+    if *ui.folder_path.borrow() != icon_key {
+        *ui.folder_path.borrow_mut() = icon_key;
+        let img = if folder_exists {
+            Some(
+                objc2_app_kit::NSWorkspace::sharedWorkspace()
+                    .iconForFile(&NSString::from_str(trimmed)),
+            )
         } else {
-            "/Users"
+            let generic =
+                "/System/Library/CoreServices/CoreTypes.bundle/Contents/Resources/GenericFolderIcon.icns";
+            if std::path::Path::new(generic).exists() {
+                NSImage::initWithContentsOfFile(
+                    NSImage::alloc(),
+                    &NSString::from_str(generic),
+                )
+            } else {
+                NSImage::imageWithSystemSymbolName_accessibilityDescription(
+                    &NSString::from_str("folder"),
+                    Some(&NSString::from_str("Folder")),
+                )
+            }
         };
-        let img = objc2_app_kit::NSWorkspace::sharedWorkspace().iconForFile(&NSString::from_str(path));
-        ui.folder_icon.setImage(Some(&img));
+        if let Some(img) = img {
+            ui.folder_icon.setImage(Some(&img));
+        }
     }
-    set_text(&ui.size, &s.folder_summary);
-    let used = if s.folder_summary.is_empty() { 0.0 } else { ui.size.fittingSize().width + 2.0 };
+    if folder_missing {
+        set_text(&ui.size, "Folder not found");
+        ui.size.setTextColor(Some(&NSColor::systemRedColor()));
+    } else {
+        set_text(&ui.size, &s.folder_summary);
+        ui.size.setTextColor(Some(&NSColor::secondaryLabelColor()));
+    }
+    let summary_text = ui.size.stringValue().to_string();
+    let used = if summary_text.is_empty() {
+        0.0
+    } else {
+        ui.size.fittingSize().width + 6.0
+    };
     let f = ui.size.frame();
     ui.change.setFrame(rect(f.origin.x + used, f.origin.y - 1.0, 60.0, 18.0));
 

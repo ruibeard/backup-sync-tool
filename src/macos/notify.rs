@@ -633,13 +633,6 @@ fn alert_inner(title: &str, message: &str) {
     restore_accessory_policy();
 }
 
-pub fn pair_watch_folder_required() {
-    alert(
-        "Backup Sync — Pair Device",
-        "Set a Watch Folder first (Open → Choose), then pair again.",
-    );
-}
-
 pub fn pair_failed(message: &str) {
     let message = message.to_string();
     // Close panel + alert on one main turn (avoids finish/alert race).

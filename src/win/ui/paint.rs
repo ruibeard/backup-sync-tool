@@ -236,7 +236,16 @@ unsafe fn draw_sync_bridge(hdc: HDC, br: &RECT, st: &WndState) {
         DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX,
     );
     let app = st.app.snapshot();
-    if app.local_files > 0 || app.folder_bytes > 0 {
+    if !st.config.watch_folder.trim().is_empty() && !watch_folder_is_valid(&st.config.watch_folder)
+    {
+        SetTextColor(hdc, COLORREF(C_BRIDGE_CONN_FAIL));
+        draw_text_w(
+            hdc,
+            &left_size,
+            "Folder not found",
+            DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX,
+        );
+    } else if app.local_files > 0 || app.folder_bytes > 0 {
         SetTextColor(hdc, COLORREF(C_STATUS_MUTED));
         draw_text_w(
             hdc,
