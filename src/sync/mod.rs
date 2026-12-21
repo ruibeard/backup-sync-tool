@@ -111,6 +111,20 @@ pub fn remove_state(device_uuid: &str) {
     }
 }
 
+/// Tell the server a pairing is no longer used. Best effort, in the background:
+/// being offline must not block Disconnect or a new pairing.
+pub fn revoke_pairing(pair_api_base: &str, device_token: String) {
+    if device_token.is_empty() {
+        return;
+    }
+    let api = SyncApiClient::new(pair_api_base, &device_token);
+    thread::spawn(move || match api.disconnect() {
+        // Auth: the server had already revoked it.
+        Ok(()) | Err(ApiError::Auth(_)) => logs::append("Old pairing revoked on the server."),
+        Err(err) => logs::append(&format!("Old pairing not revoked on the server: {err}")),
+    });
+}
+
 impl SyncEngine {
     pub fn start(cfg: Config, status: Sender<AppCommand>) -> Result<Self, String> {
         if !config::is_paired(&cfg) {
@@ -2403,5 +2417,97 @@ mod tests {
             .err()
             .expect("missing watch folder must return Err");
         assert!(err.to_string().contains("watch folder not found"), "got {err}");
+    }
+}
+
+#[cfg(test)]
+mod revoke_tests {
+    use super::store::tests::serve_once;
+    use crate::config::{self, Config};
+    use std::fs;
+    use std::sync::{Mutex, MutexGuard};
+    use std::time::{Duration, Instant};
+
+    /// These tests all write the one (test) config file.
+    static CONFIG_FILE: Mutex<()> = Mutex::new(());
+
+    fn paired(pair_api_base: &str) -> (Config, MutexGuard<'static, ()>) {
+        let guard = CONFIG_FILE.lock().unwrap_or_else(|e| e.into_inner());
+        let cfg = Config {
+            pair_api_base: pair_api_base.into(),
+            device_uuid: "old-device".into(),
+            customer: "old-folder".into(),
+            ..Config::default()
+        };
+        (config::save_pairing_candidate(cfg, "old-token").unwrap(), guard)
+    }
+
+    #[test]
+    fn disconnect_tells_the_server() {
+        let (url, requests) = serve_once("200 OK", "", b"{}".to_vec());
+        let (mut cfg, _guard) = paired(&url);
+        config::clear_pairing(&mut cfg).unwrap();
+        assert!(!config::is_paired(&cfg));
+        let (head, _) = requests.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(head.starts_with("POST /obj/api/sync/disconnect "), "{head}");
+        assert!(head.contains("Authorization: Bearer old-token\r\n"), "{head}");
+    }
+
+    #[test]
+    fn disconnect_works_when_the_server_has_no_endpoint() {
+        let (url, requests) = serve_once("404 Not Found", "", Vec::new());
+        let (mut cfg, _guard) = paired(&url);
+        config::clear_pairing(&mut cfg).unwrap();
+        assert!(!config::is_paired(&cfg));
+        assert!(!config::is_paired(&config::load()));
+        requests.recv_timeout(Duration::from_secs(5)).unwrap();
+    }
+
+    #[test]
+    fn disconnect_does_not_wait_for_a_silent_server() {
+        // Accepts the connection and never answers.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let (mut cfg, _guard) = paired(&format!("http://{}", listener.local_addr().unwrap()));
+        let started = Instant::now();
+        config::clear_pairing(&mut cfg).unwrap();
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert!(!config::is_paired(&config::load()));
+    }
+
+    #[test]
+    fn disconnect_works_offline() {
+        let (mut cfg, _guard) = paired("http://127.0.0.1:1");
+        config::clear_pairing(&mut cfg).unwrap();
+        assert!(!config::is_paired(&config::load()));
+    }
+
+    #[test]
+    fn a_new_pairing_revokes_the_old_token_only() {
+        let (url, requests) = serve_once("200 OK", "", b"{}".to_vec());
+        let (mut cfg, _guard) = paired(&url);
+        cfg.device_uuid = "new-device".into();
+        cfg.customer = "new-folder".into();
+        let cfg = config::save_pairing_candidate(cfg, "new-token").unwrap();
+        let (head, _) = requests.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(head.contains("Authorization: Bearer old-token\r\n"), "{head}");
+        assert_eq!(crate::secret::decrypt(&cfg.device_token_enc).unwrap(), "new-token");
+        assert_eq!(config::load().customer, "new-folder");
+        crate::secret::remove_device_token(&cfg.device_token_enc);
+    }
+
+    #[test]
+    fn a_pairing_that_cannot_be_saved_keeps_the_old_one() {
+        let (url, requests) = serve_once("200 OK", "", b"{}".to_vec());
+        let (cfg, _guard) = paired(&url);
+        // A folder in place of the config file makes the save fail.
+        let path = crate::paths::app_support_dir().join("backupsynctool.json");
+        fs::remove_file(&path).unwrap();
+        fs::create_dir(&path).unwrap();
+        let result = config::save_pairing_candidate(cfg.clone(), "new-token");
+        fs::remove_dir(&path).unwrap();
+        assert!(result.is_err());
+        assert!(requests.recv_timeout(Duration::from_millis(500)).is_err());
+        assert_eq!(crate::secret::decrypt(&cfg.device_token_enc).unwrap(), "old-token");
+        crate::secret::remove_device_token(&cfg.device_token_enc);
     }
 }

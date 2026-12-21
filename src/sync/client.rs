@@ -145,6 +145,16 @@ impl SyncApiClient {
             .map_err(map_ureq)?;
         move_results(&read_json(resp)?, moves.len())
     }
+
+    /// Revoke this device, so the server stops listing it.
+    pub fn disconnect(&self) -> Result<(), ApiError> {
+        self.agent
+            .post(&format!("{}/api/sync/disconnect", self.base))
+            .set("Authorization", &format!("Bearer {}", self.token))
+            .send_string("")
+            .map_err(map_ureq)?;
+        Ok(())
+    }
 }
 
 fn move_results(

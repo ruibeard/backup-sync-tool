@@ -124,7 +124,7 @@ The desktop is paired when config has non-empty `device_token_enc`, `device_uuid
 
 Response includes `code`, `approve_url` (QR target), `poll_token`, `poll_interval_ms`, and optional `control_plane_url` (`APP_URL`, no trailing slash — desktop logs `control_plane_url mismatch` if it differs from `pair_api_base`).
 
-Approval returns once via poll: `status: "approved"`, `device_uuid`, `device_token`, `customer` (no store keys). Both Windows and macOS use the shared cancellable flow and status mapper in `src/pairing.rs`. Desktop validates all fields, stages and protects the token, atomically saves config, and starts sync. Failed, cancelled, or rejected pairing must never replace an active pairing. Re-pairing the same machine revokes the previous active device row on Laravel.
+Approval returns once via poll: `status: "approved"`, `device_uuid`, `device_token`, `customer` (no store keys). Both Windows and macOS use the shared cancellable flow and status mapper in `src/pairing.rs`. Desktop validates all fields, stages and protects the token, atomically saves config, and starts sync. Failed, cancelled, or rejected pairing must never replace an active pairing. When a new pairing replaces an old one, the desktop revokes the old one (`POST /api/sync/disconnect`), also when the destination folder changed.
 
 **First-run flow** (same on both OSes): while not paired, the window and the QR panel lead the user through two steps — choose the folder to back up, then scan the QR code (`src/setup_guide.rs` holds the shared words). The QR code opens on its own, with no extra click, when:
 - a folder is chosen while not paired (from the guide, **Choose…**, or a missing-folder link), or
@@ -135,7 +135,7 @@ Default `pair_api_base` = `https://box.rui.cam` (editable + persisted: Windows v
 
 ### Disconnect
 
-Disconnecting from the desktop confirms with the user, stops the sync engine, atomically clears `device_token_enc`, `device_uuid`, `customer`, `server_approved_at`, and `sync_paused`, removes the macOS Keychain handle and `sync/{device_uuid}.json`, and resets UI state to disconnected. Local files, bucket files, `watch_folder`, `pair_api_base`, `start_with_windows`, and `auto_update` are kept.
+Disconnecting from the desktop confirms with the user, stops the sync engine, atomically clears `device_token_enc`, `device_uuid`, `customer`, `server_approved_at`, and `sync_paused`, removes the macOS Keychain handle and `sync/{device_uuid}.json`, and resets UI state to disconnected. It also revokes the device on Laravel (`POST /api/sync/disconnect`) in the background; being offline never blocks Disconnect, but the computer then stays listed until an operator removes it. Local files, bucket files, `watch_folder`, `pair_api_base`, `start_with_windows`, and `auto_update` are kept.
 
 ---
 
@@ -148,6 +148,7 @@ Authenticated with `Authorization: Bearer <device_token>` (`throttle:sync`, 600 
 | `GET /api/sync/files` | `{files:[{path,size,etag,modified}], mode: "backup"\|"sync"}` (missing `mode` = `sync`) |
 | `POST /api/sync/sign` | `{method: GET\|PUT\|DELETE, paths:[…]}` (1..500) → `{urls, expires_in}` (1 h SigV4 `UNSIGNED-PAYLOAD`) |
 | `POST /api/sync/move` | `{moves:[{from?,to,etag}]}` (1..100) → `{results:[{etag}\|{error}]}` |
+| `POST /api/sync/disconnect` | Revokes the calling device |
 
 Engine behavior:
 1. Starts on launch (if paired and not paused), after pair approval, and after saving a watch folder.

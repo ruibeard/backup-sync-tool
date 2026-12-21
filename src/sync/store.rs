@@ -337,7 +337,7 @@ fn map_ureq_err(op: &str, err: ureq::Error) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use std::io::BufRead;
     use std::net::TcpListener;
@@ -356,7 +356,7 @@ mod tests {
 
     /// One-shot HTTP server. Replies with `status_line`, `extra` headers and
     /// `body`. Sends back the request line, headers and PUT body it read.
-    fn serve_once(
+    pub(in crate::sync) fn serve_once(
         status_line: &'static str,
         extra: &'static str,
         body: Vec<u8>,

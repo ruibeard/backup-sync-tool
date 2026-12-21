@@ -12,6 +12,11 @@ const APP_DIR_NAME: &str = "BackupSyncTool";
 
 /// Root directory for app-local state (config, sync state, logs).
 pub fn app_support_dir() -> PathBuf {
+    // Tests must never touch the config, state or logs of an installed app.
+    if cfg!(test) {
+        return std::env::temp_dir().join("BackupSyncTool-test");
+    }
+
     #[cfg(windows)]
     {
         if let Some(base) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {

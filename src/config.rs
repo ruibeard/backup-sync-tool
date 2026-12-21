@@ -211,9 +211,13 @@ fn replace_file(temporary: &std::path::Path, destination: &std::path::Path) -> s
 pub fn save_pairing_candidate(mut candidate: Config, device_token: &str) -> Result<Config, String> {
     let staged =
         crate::secret::CandidateDeviceToken::stage(device_token, &candidate.device_token_enc)?;
+    let replaced_token = crate::secret::decrypt(&candidate.device_token_enc);
     candidate.device_token_enc = staged.protected().to_string();
     save(&candidate).map_err(|error| format!("Pairing succeeded but save failed: {error}"))?;
     let _ = staged.commit();
+    if let Ok(token) = replaced_token {
+        crate::sync::revoke_pairing(&candidate.pair_api_base, token);
+    }
     Ok(candidate)
 }
 
@@ -235,6 +239,9 @@ pub fn clear_pairing(cfg: &mut Config) -> Result<(), String> {
     let cleared = cleared_pairing_config(cfg);
     save(&cleared).map_err(|error| format!("Could not save disconnected config: {error}"))?;
     *cfg = cleared;
+    if let Ok(token) = crate::secret::decrypt(&old_token) {
+        crate::sync::revoke_pairing(&cfg.pair_api_base, token);
+    }
     crate::secret::remove_device_token(&old_token);
     crate::sync::remove_state(&old_uuid);
     Ok(())
