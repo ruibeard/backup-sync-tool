@@ -45,10 +45,7 @@ struct Counting<R> {
 impl<R: Read> Read for Counting<R> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         if self.stop.load(Ordering::Acquire) {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::Interrupted,
-                "stopped",
-            ));
+            return Err(std::io::Error::other("stopped"));
         }
         let n = self.inner.read(buf)?;
         self.moved.fetch_add(n as u64, Ordering::Relaxed);
@@ -527,6 +524,22 @@ mod tests {
             .unwrap_err();
         assert!(err.contains("stopped"), "{err}");
         assert!(!tmp.exists());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn stop_ends_an_upload() {
+        let dir = temp_dir("stop-put");
+        let src = dir.join("a.sql");
+        fs::write(&src, vec![7u8; 200_000]).unwrap();
+        let (url, _rx) = serve_once("200 OK", "", Vec::new());
+        let store = FileStore::new().with_stop(Arc::new(AtomicBool::new(true)));
+        let (tx, rx) = mpsc::channel();
+        thread::spawn(move || tx.send(store.put_file(&url, &src)));
+        let result = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the upload never ended");
+        assert!(result.is_err());
         let _ = fs::remove_dir_all(dir);
     }
 
