@@ -469,6 +469,8 @@ struct Download {
     remote: RemoteFile,
     /// Local file seen at plan time. A change before the rename cancels it.
     local: Option<Local>,
+    /// The local file has an older edit the bucket never held.
+    keep_loser: bool,
 }
 
 /// This device renamed `from` to `upload.rel`: the server copies the object
@@ -791,6 +793,7 @@ fn make_plan(
                 rel: rel.clone(),
                 remote: remote[rel].clone(),
                 local,
+                keep_loser: false,
             }),
             Decision::DeleteRemote => plan.remote_deletes.push(rel.clone()),
             Decision::DeleteLocal => plan.local_deletes.push(rel.clone()),
@@ -912,6 +915,7 @@ fn make_plan(
                 rel: rel.clone(),
                 remote: remote.clone(),
                 local: Some(local),
+                keep_loser: true,
             });
         }
     }
@@ -1506,6 +1510,21 @@ fn download_one(
     with_retries(ctx, || {
         ctx.store.get_file_fast(&url, &tmp, d.remote.size, md5)
     })?;
+    if d.keep_loser {
+        // Upload the losing edit, then the winner again on top of it: the
+        // bucket history then holds the edit this download replaces.
+        let kept = [&abs, &tmp].into_iter().try_for_each(|path| {
+            let urls = ctx
+                .api
+                .sign(Method::Put, std::slice::from_ref(&d.rel))
+                .map_err(|e| format!("sign: {e}"))?;
+            with_retries(ctx, || ctx.store.put_file(&urls[0], path)).map(|_| ())
+        });
+        if let Err(err) = kept {
+            let _ = fs::remove_file(&tmp);
+            return Err(format!("keep the older edit: {err}"));
+        }
+    }
     // The user edited the file while it downloaded: keep their edit.
     let now = file_fingerprint(&abs)
         .ok()
@@ -2013,6 +2032,7 @@ mod tests {
                 modified: "2026-01-02T03:04:05.000Z".into(),
             },
             local: None,
+            keep_loser: false,
         }
     }
 
@@ -2326,6 +2346,24 @@ mod tests {
         sync(&a, &mut sa);
         same_tree(&a.root, &b.root);
         assert_eq!(fs::read(a.root.join("empty.txt")).unwrap(), b"from B");
+
+        // A's older edit loses to B's newer one, but reaches the bucket first,
+        // so its history keeps it. (rclone has no versions: count the bytes.)
+        let (loser, winner) = (b"A edited this offline", b"B was later");
+        fs::write(a.root.join("empty.txt"), loser).unwrap();
+        std::thread::sleep(Duration::from_millis(1500));
+        fs::write(b.root.join("empty.txt"), winner).unwrap();
+        sync(&b, &mut sb);
+        let sent = a.store.bytes_sent();
+        sync(&a, &mut sa);
+        assert_eq!(
+            a.store.bytes_sent() - sent,
+            (loser.len() + winner.len()) as u64,
+            "the losing edit was not uploaded"
+        );
+        sync(&b, &mut sb);
+        same_tree(&a.root, &b.root);
+        assert_eq!(fs::read(b.root.join("empty.txt")).unwrap(), winner);
 
         // 4. A file put straight into the bucket lands on both devices.
         let url = a

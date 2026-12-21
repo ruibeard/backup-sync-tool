@@ -62,7 +62,7 @@ auth()->setUser($user);
 $request = Illuminate\Http\Request::create('/pair/approve', 'POST', ['code' => $code, 'remote_folder' => $folder, 'kind' => $kind]);
 $request->setLaravelSession($app['session']->driver());
 $app->instance('request', $request);
-$app->make(App\Http\Controllers\PairingController::class)->approve($request);
+$app->call([$app->make(App\Http\Controllers\PairingController::class), 'approve'], ['request' => $request]);
 if ($errors = $request->session()->get('errors')) {
     fwrite(STDERR, json_encode($errors->all()).PHP_EOL);
     exit(1);
@@ -114,7 +114,7 @@ else
   }
   A=$(pair_local A) || { echo "Pairing A failed"; exit 1; }
   B=$(pair_local B) || { echo "Pairing B failed"; exit 1; }
-  C=$(pair_local C E2E-Backup backup) || { echo "Pairing C failed"; exit 1; }
+  C=$(pair_local C XDPT.99999_E2E-Backup backup) || { echo "Pairing C failed"; exit 1; }
   export BST_E2E_C_TOKEN=$(jq -r .device_token <<<"$C")
 fi
 

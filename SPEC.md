@@ -57,7 +57,7 @@ Per path, the device remembers at last sync: object `etag`, local `size`, and lo
 | --- | --- | --- |
 | changed only | same | upload (skipped if MD5 == ETag — never re-upload identical bytes) |
 | same | changed only | download, verify size + MD5 against ETag |
-| changed | changed, or never synced | equal MD5: record without transfer. Otherwise later write wins (local mtime vs bucket LastModified) |
+| changed | changed, or never synced | equal MD5: record without transfer. Otherwise later write wins (local mtime vs bucket LastModified). A losing local edit is uploaded first and the winner put back on top, so the edit stays in bucket history |
 | deleted | unchanged | delete object |
 | unchanged | deleted | delete local file |
 | deleted | changed | download again |
