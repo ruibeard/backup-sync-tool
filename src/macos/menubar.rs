@@ -422,6 +422,7 @@ fn snapshot_from(host: &SyncHost, update_available: bool) -> StatusSnapshot {
         start_at_login: host.config.start_with_windows,
         auto_update: host.config.auto_update,
         activity_lines: app.activity.iter().rev().cloned().collect(),
+        file_pct: app.file_pct.clone(),
         syncing,
         need_files: app.need_files,
         pct: app.progress_pct(),

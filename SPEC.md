@@ -153,7 +153,7 @@ Authenticated with `Authorization: Bearer <device_token>` (`throttle:sync`, 600 
 Engine behavior:
 1. Starts on launch (if paired and not paused), after pair approval, and after saving a watch folder.
 2. FS watcher wakes the loop immediately (0.5 s settle); idle remote poll every 4 s; quiet rounds stop after `GET /api/sync/files`.
-3. Batches ≤200 files / 256 MB. Parallel workers: **32** for small files, **8** for big files (≥`BIG_FILE_BYTES`, with ranged parallel GET); **4** streaming MD5 hash workers.
+3. Batches ≤200 files / 256 MB. Parallel workers: **32** for small files, for big files (≥`BIG_FILE_BYTES`) **8** downloads (ranged parallel GET) and **2** uploads; the activity list shows the percent of each moving file and keeps those rows on top; **4** streaming MD5 hash workers.
 4. Downloads stream to `.{name}.bst-tmp`, verify size + MD5, then atomically rename; files modified mid-transfer retry next round.
 
 ---

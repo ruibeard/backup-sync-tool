@@ -67,6 +67,8 @@ pub struct StatusSnapshot {
     pub auto_update: bool,
     /// Newest first, each with the Unix time it arrived.
     pub activity_lines: Vec<(u64, String)>,
+    /// Percent of each file moving now, by relative path.
+    pub file_pct: std::collections::HashMap<String, u8>,
     pub syncing: bool,
     pub need_files: u64,
     /// Percent done in this round.
@@ -112,6 +114,8 @@ struct Row {
     path: Option<String>,
     /// When it finished. Rows still running show no time.
     at: Option<u64>,
+    /// Percent done while the file moves.
+    pct: Option<u8>,
 }
 
 struct Widgets {
@@ -410,6 +414,8 @@ fn cell_text(mtm: MainThreadMarker, col: &str, row: NSInteger) -> Retained<NSTex
     } else if col == "time" {
         if let Some(at) = r.at {
             f.setStringValue(&NSString::from_str(&crate::app::time_label(at)));
+        } else if let Some(pct) = r.pct {
+            f.setStringValue(&NSString::from_str(&format!("{pct}%")));
         }
         f.setFont(Some(&NSFont::systemFontOfSize(11.0)));
         f.setAlignment(NSTextAlignment::Right);
@@ -430,8 +436,8 @@ fn cell_text(mtm: MainThreadMarker, col: &str, row: NSInteger) -> Retained<NSTex
 }
 
 /// Activity lines (newest first) to rows, the same rules as Windows:
-/// one row per file with its latest state.
-fn rows_from(lines: &[(u64, String)]) -> Vec<Row> {
+/// one row per file with its latest state, files moving now on top.
+fn rows_from(lines: &[(u64, String)], file_pct: &std::collections::HashMap<String, u8>) -> Vec<Row> {
     let mut seen = std::collections::HashSet::new();
     let mut rows = Vec::new();
     for (at, line) in lines {
@@ -466,8 +472,10 @@ fn rows_from(lines: &[(u64, String)]) -> Vec<Row> {
             label,
             path: path.map(str::to_string),
             at: (!running).then_some(*at),
+            pct: path.filter(|_| running).and_then(|p| file_pct.get(p)).copied(),
         });
     }
+    rows.sort_by_key(|r| r.pct.is_none());
     rows
 }
 
@@ -847,7 +855,7 @@ fn paint(ui: &Widgets, s: &StatusSnapshot) {
     ui.eta.setHidden(!busy);
     set_text(&ui.eta, if moving { &s.eta } else { "" });
 
-    let rows = rows_from(&s.activity_lines);
+    let rows = rows_from(&s.activity_lines, &s.file_pct);
     let changed = ROWS.with(|r| {
         let mut r = r.borrow_mut();
         if *r == rows {

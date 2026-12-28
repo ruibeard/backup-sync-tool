@@ -4,7 +4,7 @@
 //! send `AppCommand`s and render immutable `AppSnapshot`s; they never model a
 //! transport queue or attempt individual-file retries.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, RwLock};
@@ -253,6 +253,8 @@ pub struct AppSnapshot {
     pub need_files: u64,
     pub need_bytes: u64,
     pub transfer: Transfer,
+    /// Percent of each file moving now, by relative path.
+    pub file_pct: HashMap<String, u8>,
     /// Activity lines, oldest first, each with the Unix time it arrived.
     pub activity: VecDeque<(u64, String)>,
     pub last_event_id: u64,
@@ -373,6 +375,7 @@ impl Default for AppSnapshot {
             need_files: 0,
             need_bytes: 0,
             transfer: Transfer::default(),
+            file_pct: HashMap::new(),
             activity: VecDeque::new(),
             last_event_id: 0,
             activity_epoch: 0,
@@ -415,6 +418,8 @@ pub enum AppCommand {
         transfer: Transfer,
     },
     Activity(String),
+    /// Percent of each file moving now.
+    FileProgress(HashMap<String, u8>),
     /// Files and bytes in the synced folder.
     FolderSize { files: u64, bytes: u64 },
     EngineFailed(String),
@@ -578,6 +583,7 @@ fn reduce(state: &mut AppSnapshot, command: AppCommand, events: &Sender<AppEvent
             state.need_files = 0;
             state.need_bytes = 0;
             state.transfer = Transfer::default();
+            state.file_pct.clear();
         }
         AppCommand::ClearActivity => {
             clear_activity(state);
@@ -597,6 +603,9 @@ fn reduce(state: &mut AppSnapshot, command: AppCommand, events: &Sender<AppEvent
             } else {
                 ConnectionState::Disconnected
             };
+            if folder_state != "syncing" {
+                state.file_pct.clear();
+            }
             state.folder_state = folder_state;
             state.local_files = local_files;
             state.global_files = local_files;
@@ -621,6 +630,7 @@ fn reduce(state: &mut AppSnapshot, command: AppCommand, events: &Sender<AppEvent
                 }
             }
         }
+        AppCommand::FileProgress(files) => state.file_pct = files,
         AppCommand::FolderSize { files, bytes } => {
             state.local_files = files;
             state.folder_bytes = bytes;
@@ -642,6 +652,7 @@ fn reduce(state: &mut AppSnapshot, command: AppCommand, events: &Sender<AppEvent
             state.need_files = 0;
             state.need_bytes = 0;
             state.transfer = Transfer::default();
+            state.file_pct.clear();
             state.synced_at = 0;
             state.folder_bytes = 0;
             clear_activity(state);

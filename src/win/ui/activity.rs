@@ -152,6 +152,23 @@ fn insert_activity_row(st: &mut WndState, key: Option<&str>, row: ActivityRow) {
     st.activity_rows.truncate(MAX_ACTIVITY_ROWS);
 }
 
+/// Put live percents on the running rows and keep those rows on top.
+unsafe fn apply_file_progress(hwnd: HWND, pct: &std::collections::HashMap<String, u8>) {
+    let rows = &mut stmut(hwnd).activity_rows;
+    let mut changed = false;
+    for row in rows.iter_mut().filter(|r| r.kind == ActivityKind::Syncing) {
+        let now = row.path.as_ref().and_then(|p| pct.get(p)).copied();
+        changed |= row.pct != now;
+        row.pct = now;
+    }
+    if !rows.is_sorted_by_key(|r| r.pct.is_none()) {
+        rows.sort_by_key(|r| r.pct.is_none());
+        refresh_activity_listbox(hwnd);
+    } else if changed {
+        let _ = InvalidateRect(activity_list_hwnd(hwnd), None, FALSE);
+    }
+}
+
 unsafe fn apply_activity_log(hwnd: HWND, at: u64, message: &str) {
     let Some((key, row)) = row_from_log_message(message, at) else {
         return;

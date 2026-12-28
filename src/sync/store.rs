@@ -6,11 +6,12 @@
 //! the MD5 of its bytes, so MD5 is the hash used everywhere here.
 
 use md5::{Digest, Md5};
+use std::collections::HashMap;
 use std::fs;
 use std::io::{Read, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use ureq::Agent;
 
@@ -33,12 +34,17 @@ pub struct FileStore {
     sent: Arc<AtomicU64>,
     /// Set when the engine stops: transfers in flight end at the next read.
     stop: Arc<AtomicBool>,
+    /// Files moving now: bytes moved so far, and size.
+    files: Arc<Mutex<HashMap<String, (Arc<AtomicU64>, u64)>>>,
+    /// Counter of the one file this handle moves (see `for_file`).
+    file: Option<Arc<AtomicU64>>,
 }
 
-/// Adds every byte read to a shared counter.
+/// Adds every byte read to a shared counter, and to the file's own.
 struct Counting<R> {
     inner: R,
     moved: Arc<AtomicU64>,
+    file: Option<Arc<AtomicU64>>,
     stop: Arc<AtomicBool>,
 }
 
@@ -49,6 +55,9 @@ impl<R: Read> Read for Counting<R> {
         }
         let n = self.inner.read(buf)?;
         self.moved.fetch_add(n as u64, Ordering::Relaxed);
+        if let Some(file) = &self.file {
+            file.fetch_add(n as u64, Ordering::Relaxed);
+        }
         Ok(n)
     }
 }
@@ -66,6 +75,49 @@ impl FileStore {
             moved: Arc::new(AtomicU64::new(0)),
             sent: Arc::new(AtomicU64::new(0)),
             stop: Arc::new(AtomicBool::new(false)),
+            files: Arc::default(),
+            file: None,
+        }
+    }
+
+    /// A handle that also counts the bytes of `rel`, for its progress row.
+    pub fn for_file(&self, rel: &str, size: u64) -> Self {
+        let counter = Arc::new(AtomicU64::new(0));
+        self.files
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(rel.to_string(), (Arc::clone(&counter), size));
+        Self {
+            file: Some(counter),
+            ..self.clone()
+        }
+    }
+
+    /// `rel` stopped moving.
+    pub fn file_ended(&self, rel: &str) {
+        self.files
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(rel);
+    }
+
+    /// Percent of each file moving now. Stays at 99 until the store confirms.
+    pub fn file_progress(&self) -> HashMap<String, u8> {
+        self.files
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .iter()
+            .map(|(rel, (moved, size))| {
+                let pct = moved.load(Ordering::Relaxed).saturating_mul(100) / (*size).max(1);
+                (rel.clone(), pct.min(99) as u8)
+            })
+            .collect()
+    }
+
+    /// Each attempt sends or receives the file from the start.
+    fn restart_file(&self) {
+        if let Some(file) = &self.file {
+            file.store(0, Ordering::Relaxed);
         }
     }
 
@@ -89,6 +141,7 @@ impl FileStore {
         Counting {
             inner,
             moved: Arc::clone(&self.moved),
+            file: self.file.clone(),
             stop: Arc::clone(&self.stop),
         }
     }
@@ -97,12 +150,14 @@ impl FileStore {
         Counting {
             inner,
             moved: Arc::clone(&self.sent),
+            file: self.file.clone(),
             stop: Arc::clone(&self.stop),
         }
     }
 
     /// Stream `path` to the store with one PUT. Returns the new ETag.
     pub fn put_file(&self, url: &str, path: &Path) -> Result<String, String> {
+        self.restart_file();
         let file = fs::File::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
         let len = file
             .metadata()
@@ -144,6 +199,7 @@ impl FileStore {
         size: u64,
         md5_hex: &str,
     ) -> Result<(), String> {
+        self.restart_file();
         let resp = self
             .agent
             .get(url)
@@ -180,6 +236,7 @@ impl FileStore {
         md5_hex: &str,
         part_bytes: u64,
     ) -> Result<(), String> {
+        self.restart_file();
         let result = (|| {
             let file = fs::File::create(dest_tmp)
                 .map_err(|e| format!("create temp file: {e}"))?;
@@ -408,6 +465,23 @@ pub(super) mod tests {
         assert!(head.to_ascii_lowercase().contains("content-length: 300000"));
         assert!(!head.to_ascii_lowercase().contains("transfer-encoding"));
         assert_eq!(body, data);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn file_progress_follows_one_file_until_it_ends() {
+        let dir = temp_dir("progress");
+        let file = dir.join("a.bin");
+        fs::write(&file, vec![1u8; 1000]).unwrap();
+        let (url, _rx) = serve_once("200 OK", "ETag: \"e\"\r\n", Vec::new());
+        let store = FileStore::new();
+        let tracked = store.for_file("a.bin", 4000);
+        assert_eq!(store.file_progress()["a.bin"], 0);
+        tracked.put_file(&url, &file).unwrap();
+        assert_eq!(store.file_progress()["a.bin"], 25);
+        assert_eq!(store.bytes_sent(), 1000);
+        store.file_ended("a.bin");
+        assert!(store.file_progress().is_empty());
         let _ = fs::remove_dir_all(dir);
     }
 

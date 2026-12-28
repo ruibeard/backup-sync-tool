@@ -71,9 +71,12 @@ const TRANSFER_WORKERS: usize = 8;
 /// Files below `BIG_FILE_BYTES` (photos, documents) run 32 at a time:
 /// they spend most of their time waiting on the server, not on bandwidth.
 const SMALL_WORKERS: usize = 32;
-/// Big files (videos, models, archives) run 8 at a time; each one already
-/// downloads in parallel parts.
+/// Big files (videos, models, archives) download 8 at a time; each one
+/// already downloads in parallel parts.
 const BIG_WORKERS: usize = 8;
+/// Big uploads share one uplink: 2 at a time, so each file finishes sooner
+/// and an interruption loses at most two.
+const BIG_UPLOAD_WORKERS: usize = 2;
 const BIG_FILE_BYTES: u64 = store::RANGED_MIN_BYTES;
 const HASH_WORKERS: usize = 4;
 /// Files per signing request (server cap is 500).
@@ -635,6 +638,7 @@ fn progress_ticker(
                 q.pop_front();
             }
         }
+        let _ = tx.send(AppCommand::FileProgress(ctx.store.file_progress()));
         let rate_bps = transfer_rate(&samples);
         let done = ctx.files_done.load(Ordering::Relaxed);
         let skipped = ctx.up_skipped.load(Ordering::Relaxed);
@@ -1359,14 +1363,17 @@ fn upload_all(
         &jobs,
         |(_, u)| u.local.size >= BIG_FILE_BYTES,
         SMALL_WORKERS,
-        BIG_WORKERS,
+        BIG_UPLOAD_WORKERS,
         |&(i, u)| {
             if ctx.stopping() {
                 return Err("stopped".to_string());
             }
             let url = book.url(i)?;
             reporter.line(format!("Uploading {}", u.rel));
-            let result = with_retries(ctx, || ctx.store.put_file(&url, &u.abs)).and_then(|etag| {
+            let store = ctx.store.for_file(&u.rel, u.local.size);
+            let sent = with_retries(ctx, || store.put_file(&url, &u.abs));
+            ctx.store.file_ended(&u.rel);
+            let result = sent.and_then(|etag| {
                 // Stored bytes must be the bytes that were planned.
                 match file_fingerprint(&u.abs) {
                     Ok((size, mtime_ns))
@@ -1504,9 +1511,10 @@ fn download_one(
     } else {
         ""
     };
-    with_retries(ctx, || {
-        ctx.store.get_file_fast(&url, &tmp, d.remote.size, md5)
-    })?;
+    let store = ctx.store.for_file(&d.rel, d.remote.size);
+    let received = with_retries(ctx, || store.get_file_fast(&url, &tmp, d.remote.size, md5));
+    ctx.store.file_ended(&d.rel);
+    received?;
     if d.keep_loser {
         // Upload the losing edit, then the winner again on top of it: the
         // bucket history then holds the edit this download replaces.

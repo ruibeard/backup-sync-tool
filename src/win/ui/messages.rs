@@ -56,6 +56,7 @@ unsafe fn on_app_snapshot(hwnd: HWND, lp: LPARAM) -> LRESULT {
     for (at, line) in &new_activity.1 {
         apply_activity_log(hwnd, *at, line);
     }
+    apply_file_progress(hwnd, &snapshot.file_pct);
     if state == UiSyncState::Checking || state == UiSyncState::Syncing {
         SetTimer(hwnd, IDT_SYNC_ANIM, SYNC_ANIM_MS, None);
     } else {
