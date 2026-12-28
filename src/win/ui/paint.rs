@@ -519,7 +519,7 @@ unsafe fn draw_setup_guide(hdc: HDC, st: &WndState) {
 fn bridge_pc_path(st: &WndState) -> String {
     let path = st.config.watch_folder.trim();
     if !watch_folder_is_valid(path) {
-        "Choose backup folder".to_string()
+        "Choose a folder to back up…".to_string()
     } else {
         path.to_string()
     }

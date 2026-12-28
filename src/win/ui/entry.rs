@@ -117,7 +117,6 @@ unsafe extern "system" fn wnd_proc(
             let text_clr = match id {
                 IDC_REPO | IDC_AUTHOR => C_BLUE,
                 IDC_ACTIVITY_HDR => 0x00888888,
-                IDC_ACTIVITY_SUBHDR => 0x00999999,
                 _ => C_LABEL,
             };
             SetTextColor(hdc, COLORREF(text_clr));
@@ -153,6 +152,16 @@ unsafe extern "system" fn wnd_proc(
                 return LRESULT(GetStockObject(NULL_BRUSH).0 as isize);
             }
             LRESULT((*st).br_win.0 as isize)
+        }
+
+        // The folder icon and path open the folder, as on macOS.
+        WM_LBUTTONUP if over_folder(hwnd) => {
+            do_open_local_folder(hwnd);
+            LRESULT(0)
+        }
+        WM_SETCURSOR if HWND(wparam.0 as *mut _) == hwnd && over_folder(hwnd) => {
+            SetCursor(LoadCursorW(None, IDC_HAND).ok());
+            LRESULT(1)
         }
 
         WM_COMMAND => on_command(hwnd, wparam),

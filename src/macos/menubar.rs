@@ -402,7 +402,7 @@ fn snapshot_from(host: &SyncHost, update_available: bool) -> StatusSnapshot {
     let server_status = match &app.connection {
         crate::app::ConnectionState::ReconnectRequired { .. } => "Reconnect required".into(),
         crate::app::ConnectionState::Connecting => "Connecting…".into(),
-        crate::app::ConnectionState::Connected => "Connected".into(),
+        crate::app::ConnectionState::Connected => app.connected_label().into(),
         crate::app::ConnectionState::Disconnected if app.folder_state == "missing_folder" => {
             "Watch folder not found".into()
         }

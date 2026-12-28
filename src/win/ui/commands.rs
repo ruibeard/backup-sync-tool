@@ -56,15 +56,35 @@ unsafe fn on_command(hwnd: HWND, wp: WPARAM) -> LRESULT {
             }
         }
         IDC_SETUP_QR => show_setup_qr(hwnd),
-        IDC_OPEN_LOCAL_FOLDER => do_open_local_folder(hwnd),
         IDC_UPDATE_LINK => do_update(hwnd),
         IDC_GITHUB => do_open_repo(hwnd),
         IDC_PAIR_DEVICE => do_pair_device(hwnd),
-        IDC_DISCONNECT_DEVICE => do_disconnect_device(hwnd),
+        IDC_SERVER_MENU => show_server_menu(hwnd),
         IDC_PAUSE_SYNC => toggle_pause(hwnd),
         _ => {}
     }
     LRESULT(0)
+}
+
+/// The "⋯" button: the same two actions as on macOS.
+unsafe fn show_server_menu(hwnd: HWND) {
+    const ID_RECONNECT: usize = 1;
+    const ID_DISCONNECT: usize = 2;
+    let Ok(menu) = CreatePopupMenu() else {
+        return;
+    };
+    let _ = AppendMenuW(menu, MF_STRING, ID_RECONNECT, w!("Reconnect Server…"));
+    let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+    let _ = AppendMenuW(menu, MF_STRING, ID_DISCONNECT, w!("Disconnect…"));
+    let mut rc = RECT::default();
+    GetWindowRect(GetDlgItem(hwnd, IDC_SERVER_MENU as i32), &mut rc).ok();
+    let cmd = TrackPopupMenu(menu, TPM_RETURNCMD, rc.left, rc.bottom, Some(0), hwnd, None);
+    let _ = DestroyMenu(menu);
+    match cmd.0 as usize {
+        ID_RECONNECT => do_pair_device(hwnd),
+        ID_DISCONNECT => do_disconnect_device(hwnd),
+        _ => {}
+    }
 }
 
 unsafe fn do_disconnect_device(hwnd: HWND) {
@@ -156,7 +176,6 @@ unsafe fn apply_pairing_folder_hint(hwnd: HWND, watch_folder: &str) {
     st.detected_customer = customer;
     st.remote_folder_from_xd = from_xd;
     invalidate_bridge(hwnd);
-    update_server_tooltip(hwnd);
 }
 
 unsafe fn browse_local(hwnd: HWND, persist_after_select: bool) -> bool {
@@ -255,13 +274,11 @@ unsafe fn do_open_local_folder(hwnd: HWND) {
 unsafe fn layout_setup_guide(hwnd: HWND, client_h: i32) {
     let st = stmut(hwnd);
     for id in [
-        IDC_OPEN_LOCAL_FOLDER,
         IDC_BROWSE_LOCAL,
         IDC_PAIR_DEVICE,
-        IDC_DISCONNECT_DEVICE,
+        IDC_SERVER_MENU,
         IDC_PAUSE_SYNC,
         IDC_ACTIVITY_HDR,
-        IDC_ACTIVITY_SUBHDR,
         IDC_ACTIVITY_LIST,
     ] {
         let _ = ShowWindow(GetDlgItem(hwnd, id as i32), SW_HIDE);
@@ -403,7 +420,6 @@ unsafe fn do_pair_device(hwnd: HWND) {
         st.remote_folder_from_xd = xd.is_some();
         st.detected_customer = xd.as_ref().and_then(|d| non_empty(d.customer.clone()));
         invalidate_bridge(hwnd);
-        update_server_tooltip(hwnd);
     }
     let cancel = Arc::new(AtomicBool::new(false));
     st.pair_id = st.pair_id.wrapping_add(1);
@@ -411,8 +427,7 @@ unsafe fn do_pair_device(hwnd: HWND) {
     st.pair_cancel = Some(cancel.clone());
     let raw = hwnd.0 as isize;
 
-    let _ = ShowWindow(GetDlgItem(hwnd, IDC_PAIR_DEVICE as i32), SW_HIDE);
-    let _ = ShowWindow(GetDlgItem(hwnd, IDC_DISCONNECT_DEVICE as i32), SW_HIDE);
+    place_server_buttons(hwnd);
     show_pair_qr_window(hwnd);
     update_bridge_display(hwnd);
     logs::append(&format!("Pairing with control plane: {api_base}"));
@@ -748,7 +763,7 @@ unsafe fn layout_main(hwnd: HWND) {
     for id in SETUP_BTN_IDS {
         let _ = ShowWindow(GetDlgItem(hwnd, id as i32), SW_HIDE);
     }
-    for id in [IDC_ACTIVITY_HDR, IDC_ACTIVITY_SUBHDR, IDC_ACTIVITY_LIST] {
+    for id in [IDC_ACTIVITY_HDR, IDC_ACTIVITY_LIST] {
         let _ = ShowWindow(GetDlgItem(hwnd, id as i32), SW_SHOW);
     }
 
@@ -760,23 +775,12 @@ unsafe fn layout_main(hwnd: HWND) {
         (*st).hfont_bridge,
     );
 
-    let sub_w = 180;
     SetWindowPos(
         GetDlgItem(hwnd, IDC_ACTIVITY_HDR as i32),
         None,
         M,
         y,
-        (*st).inner_w - sub_w - PAD,
-        HDR_H,
-        SWP_NOZORDER,
-    )
-    .ok();
-    SetWindowPos(
-        GetDlgItem(hwnd, IDC_ACTIVITY_SUBHDR as i32),
-        None,
-        M + (*st).inner_w - sub_w,
-        y,
-        sub_w,
+        (*st).inner_w,
         HDR_H,
         SWP_NOZORDER,
     )

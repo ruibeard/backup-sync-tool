@@ -75,7 +75,7 @@ pub unsafe fn show_tray_menu(hwnd: HWND, paused: bool, paired: bool) {
             w!("Pause Sync")
         };
         AppendMenuW(hmenu, MF_STRING, ID_TRAY_PAUSE, pause).ok();
-        AppendMenuW(hmenu, MF_STRING, ID_TRAY_DISCONNECT, w!("Disconnect...")).ok();
+        AppendMenuW(hmenu, MF_STRING, ID_TRAY_DISCONNECT, w!("Disconnect…")).ok();
         AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null()).ok();
     }
     AppendMenuW(hmenu, MF_STRING, ID_TRAY_OPEN, w!("Open")).ok();

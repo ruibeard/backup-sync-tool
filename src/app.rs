@@ -264,9 +264,20 @@ pub struct AppSnapshot {
     pub synced_at: u64,
     /// Total size of the synced folder, from the engine's last round.
     pub folder_bytes: u64,
+    /// A backup folder: this device never downloads.
+    pub upload_only: bool,
 }
 
 impl AppSnapshot {
+    /// The server line while connected; says when files only go up.
+    pub fn connected_label(&self) -> &'static str {
+        if self.upload_only {
+            "Connected · upload only"
+        } else {
+            "Connected"
+        }
+    }
+
     /// Percent done in this sync round: by bytes, or by files when no bytes move.
     pub fn progress_pct(&self) -> u64 {
         let t = self.transfer;
@@ -278,7 +289,7 @@ impl AppSnapshot {
             .unwrap_or(0)
     }
 
-    /// "Upload 2.0 GB · 5.1 MB/s   Download 10.3 GB · 20.0 MB/s": bytes left
+    /// "Upload 2.0 GB left · 5.1 MB/s   Download 10.3 GB left · 20.0 MB/s": bytes left
     /// and speed per direction. A direction with nothing to move is left out.
     pub fn direction_detail(&self) -> String {
         let t = self.transfer;
@@ -290,7 +301,7 @@ impl AppSnapshot {
             if total == 0 {
                 continue;
             }
-            let mut part = format!("{name} {}", format_bytes(left));
+            let mut part = format!("{name} {} left", format_bytes(left));
             if bps > 0 {
                 part.push_str(&format!(" · {}/s", format_bytes(bps)));
             }
@@ -381,6 +392,7 @@ impl Default for AppSnapshot {
             activity_epoch: 0,
             synced_at: 0,
             folder_bytes: 0,
+            upload_only: false,
         }
     }
 }
@@ -422,6 +434,8 @@ pub enum AppCommand {
     FileProgress(HashMap<String, u8>),
     /// Files and bytes in the synced folder.
     FolderSize { files: u64, bytes: u64 },
+    /// Whether the server says this is a backup folder.
+    UploadOnly(bool),
     EngineFailed(String),
     Disconnected,
     #[cfg_attr(not(windows), allow(dead_code))] // Windows shell only
@@ -631,6 +645,7 @@ fn reduce(state: &mut AppSnapshot, command: AppCommand, events: &Sender<AppEvent
             }
         }
         AppCommand::FileProgress(files) => state.file_pct = files,
+        AppCommand::UploadOnly(on) => state.upload_only = on,
         AppCommand::FolderSize { files, bytes } => {
             state.local_files = files;
             state.folder_bytes = bytes;
@@ -655,6 +670,7 @@ fn reduce(state: &mut AppSnapshot, command: AppCommand, events: &Sender<AppEvent
             state.file_pct.clear();
             state.synced_at = 0;
             state.folder_bytes = 0;
+            state.upload_only = false;
             clear_activity(state);
         }
         AppCommand::Shutdown | AppCommand::Flush(_) => {}
@@ -773,6 +789,7 @@ mod tests {
             need_bytes: 1024,
             synced_at: 12345,
             folder_bytes: 4096,
+            upload_only: true,
             ..AppSnapshot::default()
         };
         reduce(&mut state, AppCommand::Disconnected, &mpsc::channel().0);
@@ -783,6 +800,7 @@ mod tests {
         assert_eq!(state.need_files, 0);
         assert_eq!(state.synced_at, 0);
         assert_eq!(state.folder_bytes, 0);
+        assert_eq!(state.connected_label(), "Connected");
         assert!(state.activity.is_empty());
         assert_eq!(state.activity_epoch, 1);
     }

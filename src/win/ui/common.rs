@@ -45,7 +45,7 @@ use windows::Win32::Graphics::Gdi as gdi;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::*;
-use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, SetFocus};
+use windows::Win32::UI::Input::KeyboardAndMouse::{SetFocus};
 use windows::Win32::UI::Shell::{
     DefSubclassProc, ILFree, SHBrowseForFolderW, SHGetPathFromIDListW, SetWindowSubclass,
     BFFM_INITIALIZED, BFFM_SETSELECTIONW, BIF_NEWDIALOGSTYLE, BIF_RETURNONLYFSDIRS, BROWSEINFOW,
@@ -285,7 +285,6 @@ const C_DIVIDER: u32 = 0x00F0ECE6; // section separator line
 // ── Control IDs ──────────────────────────────────────────────────────────────
 const IDC_WATCH_FOLDER: u16 = 101;
 const IDC_BROWSE_LOCAL: u16 = 102;
-const IDC_OPEN_LOCAL_FOLDER: u16 = 124;
 const IDC_ACTIVITY_LIST: u16 = 114;
 const IDC_START_WINDOWS: u16 = 115;
 const IDC_AUTO_UPDATE: u16 = 119;
@@ -294,9 +293,8 @@ const IDC_UPDATE_LINK: u16 = 122;
 const IDC_GITHUB: u16 = 211;
 const IDC_AUTHOR: u16 = 212;
 const IDC_ACTIVITY_HDR: u16 = 215;
-const IDC_ACTIVITY_SUBHDR: u16 = 216;
 const IDC_PAIR_DEVICE: u16 = 217;
-const IDC_DISCONNECT_DEVICE: u16 = 224;
+const IDC_SERVER_MENU: u16 = 224;
 const IDC_PAUSE_SYNC: u16 = 225;
 // Setup guide buttons (see `crate::setup_guide`).
 const IDC_SETUP_QR: u16 = 226;
@@ -357,11 +355,9 @@ const BRIDGE_ICO: i32 = 40;
 const BRIDGE_ICO_TILE: i32 = 52;
 const BRIDGE_BTN_H: i32 = 30;
 const BRIDGE_HEADER_H: i32 = BRIDGE_ICO_TILE + 5 + BRIDGE_NAME_H + 2 + BRIDGE_PATH_H;
-const BRIDGE_OPEN_BTN_W: i32 = 58;
 const BRIDGE_BROWSE_BTN_W: i32 = 82;
 const BRIDGE_PAIR_BTN_W: i32 = 150;
-const BRIDGE_RECONNECT_BTN_W: i32 = 94;
-const BRIDGE_DISCONNECT_BTN_W: i32 = 94;
+const BRIDGE_MENU_BTN_W: i32 = 36;
 const BRIDGE_DIVIDER_VPAD: i32 = 12;
 const BRIDGE_NAME_H: i32 = 20;
 const BRIDGE_CONN_LABEL_H: i32 = 18;
@@ -384,17 +380,11 @@ struct BridgeLayout {
     height: i32,
     divider_y: i32,
     btn_y: i32,
-    open_btn_x: i32,
-    open_btn_y: i32,
-    open_btn_w: i32,
     browse_btn_x: i32,
-    browse_btn_w: i32,
+    /// "Reconnect Server", with the "⋯" button after it.
     pair_btn_x: i32,
-    pair_btn_w: i32,
-    reconnect_btn_x: i32,
-    reconnect_btn_w: i32,
-    disconnect_btn_x: i32,
-    disconnect_btn_w: i32,
+    /// The "⋯" button when it stands alone.
+    menu_btn_x: i32,
     left_tile: RECT,
     right_tile: RECT,
     left_ico: RECT,
@@ -443,24 +433,13 @@ fn bridge_layout_at(top: i32, inner_w: i32) -> BridgeLayout {
 
     let btn_y = header_top + BRIDGE_HEADER_H + BRIDGE_DIVIDER_VPAD;
     let divider_y = btn_y + BRIDGE_BTN_H + BRIDGE_DIVIDER_VPAD;
-    let local_btns_w = BRIDGE_OPEN_BTN_W + PAD + BRIDGE_BROWSE_BTN_W;
-    let paired_btns_w = BRIDGE_RECONNECT_BTN_W + PAD + BRIDGE_DISCONNECT_BTN_W;
-    let reconnect_btn_x = right_node_x + (node_w - paired_btns_w) / 2;
     BridgeLayout {
         height: BRIDGE_H,
         divider_y,
         btn_y,
-        open_btn_x: left_node_x + (node_w - local_btns_w) / 2,
-        open_btn_y: btn_y,
-        open_btn_w: BRIDGE_OPEN_BTN_W,
-        browse_btn_x: left_node_x + (node_w - local_btns_w) / 2 + BRIDGE_OPEN_BTN_W + PAD,
-        browse_btn_w: BRIDGE_BROWSE_BTN_W,
-        pair_btn_x: right_node_x + (node_w - BRIDGE_PAIR_BTN_W) / 2,
-        pair_btn_w: BRIDGE_PAIR_BTN_W,
-        reconnect_btn_x,
-        reconnect_btn_w: BRIDGE_RECONNECT_BTN_W,
-        disconnect_btn_x: reconnect_btn_x + BRIDGE_RECONNECT_BTN_W + PAD,
-        disconnect_btn_w: BRIDGE_DISCONNECT_BTN_W,
+        browse_btn_x: left_node_x + (node_w - BRIDGE_BROWSE_BTN_W) / 2,
+        pair_btn_x: right_node_x + (node_w - BRIDGE_PAIR_BTN_W - PAD - BRIDGE_MENU_BTN_W) / 2,
+        menu_btn_x: right_node_x + (node_w - BRIDGE_MENU_BTN_W) / 2,
         left_tile,
         right_tile,
         left_ico,
@@ -575,15 +554,11 @@ struct WndState {
     sync_anim_frame: usize,
     remote_folder_from_xd: bool,
     detected_customer: Option<String>,
-    server_tooltip: HWND,
-    server_tooltip_text: Vec<u16>,
     bridge_rect: RECT,
     bridge_progress_rect: RECT,
     bridge_sync_head: String,
-    bridge_sync_meta: String,
     bridge_conn_label: String,
     bridge_conn_ok: bool,
-    bridge_btn_y: i32,
     bridge_icon_pc: HBITMAP,
     bridge_icon_cloud: HBITMAP,
     inner_w: i32,
@@ -703,10 +678,6 @@ fn setup_button_id(step: usize, button: &crate::setup_guide::StepButton) -> u16 
         (0, false) => IDC_SETUP_CHANGE,
         _ => IDC_SETUP_QR,
     }
-}
-
-fn activity_subhdr_text() -> String {
-    "Last 24 hours · newest first".to_string()
 }
 
 struct PairResult {

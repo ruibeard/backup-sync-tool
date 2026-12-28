@@ -167,6 +167,7 @@ struct Reporter {
     tx: Sender<AppCommand>,
     last: Option<(bool, &'static str, u64, u64, u64, Transfer)>,
     last_size: Option<(u64, u64)>,
+    last_upload_only: Option<bool>,
 }
 
 impl Reporter {
@@ -175,6 +176,7 @@ impl Reporter {
             tx,
             last: None,
             last_size: None,
+            last_upload_only: None,
         }
     }
 
@@ -243,6 +245,13 @@ impl Reporter {
             files: size.0,
             bytes: size.1,
         });
+    }
+
+    /// Whether this is a backup folder, sent only when it changes.
+    fn upload_only(&mut self, on: bool) {
+        if self.last_upload_only.replace(on) != Some(on) {
+            let _ = self.tx.send(AppCommand::UploadOnly(on));
+        }
     }
 
     fn failed(&mut self, reason: &str) {
@@ -519,6 +528,7 @@ fn sync_round(
     state.files.retain(|rel, _| !ignore.matches(rel));
     out.changed |= state.files.len() != before;
     let listing = ctx.api.list_files()?;
+    reporter.upload_only(listing.backup);
     if ctx.backup.swap(listing.backup, Ordering::AcqRel) != listing.backup {
         logs::append(if listing.backup {
             "sync: backup folder: upload only, deletes stay in the bucket"

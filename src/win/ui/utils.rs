@@ -22,13 +22,13 @@ unsafe fn update_bridge_display(hwnd: HWND) {
     } else if auth_fail {
         "Reconnect required".to_string()
     } else if st.bridge_conn_ok {
-        "Connected".to_string()
+        st.app.snapshot().connected_label().to_string()
     } else if st.connecting {
-        "Connecting...".to_string()
+        "Connecting…".to_string()
     } else if folder_missing {
         "Watch folder not found".to_string()
     } else {
-        "Offline, retrying...".to_string()
+        "Offline, retrying…".to_string()
     };
 
     st.bridge_sync_head = if st.config.sync_paused {
@@ -47,20 +47,6 @@ unsafe fn update_bridge_display(hwnd: HWND) {
         "All synced".to_string()
     };
 
-    st.bridge_sync_meta = if st.config.sync_paused {
-        "Paused by you\r\nResume from the tray menu".to_string()
-    } else if auth_fail && !is_syncing && !is_checking {
-        "Assignment invalid\r\nreconnect to resume".to_string()
-    } else if !paired {
-        "Pair with server\r\nto start backup".to_string()
-    } else if is_syncing {
-        "Synchronizing\r\nchanges both ways".to_string()
-    } else if is_checking {
-        "Checking...".to_string()
-    } else {
-        "Synced".to_string()
-    };
-
     invalidate_bridge(hwnd);
     refresh_setup_guide(hwnd);
     let st = stmut(hwnd);
@@ -69,26 +55,17 @@ unsafe fn update_bridge_display(hwnd: HWND) {
     let has_band = st.bridge_progress_rect.bottom > st.bridge_progress_rect.top;
     if want_band != has_band {
         layout_main(hwnd);
+    } else {
+        place_server_buttons(hwnd);
     }
 }
 
 unsafe fn restore_pair_idle_controls(hwnd: HWND) {
-    let st = stmut(hwnd);
-    let paired = is_paired(&st.config);
-    let label = if st.auth_failure_notified || paired {
-        "Reconnect"
-    } else {
-        "Connect Server"
-    };
-    let pair_hwnd = GetDlgItem(hwnd, IDC_PAIR_DEVICE as i32);
-    let _ = SetWindowTextW(pair_hwnd, &hstring(label));
-    let _ = ShowWindow(pair_hwnd, SW_SHOW);
     update_pair_button_enabled(hwnd);
     layout_main(hwnd);
 }
 
 unsafe fn apply_server_readonly(hwnd: HWND) {
-    update_server_tooltip(hwnd);
     let st = stmut(hwnd);
     st.min_client_h = required_client_height(st);
     layout_main(hwnd);
@@ -106,26 +83,45 @@ unsafe fn start_connection_check(hwnd: HWND) {
     .ok();
 }
 
-unsafe fn update_pair_button_enabled(hwnd: HWND) {
-    let pair_hwnd = GetDlgItem(hwnd, IDC_PAIR_DEVICE as i32);
-    if pair_hwnd.0.is_null() {
+/// Connected: only "⋯". Link down: "Reconnect Server" in front of it. Not
+/// paired: the setup guide has its own buttons.
+unsafe fn place_server_buttons(hwnd: HWND) {
+    let st = stmut(hwnd);
+    let menu = GetDlgItem(hwnd, IDC_SERVER_MENU as i32);
+    if menu.0.is_null() {
         return;
     }
-    let st = stmut(hwnd);
-    let pairing_active = st.pair_cancel.is_some();
-    // Not paired: the setup guide has its own buttons.
-    let show_pair = !pairing_active && !setup_guide_on(st);
-    let _ = ShowWindow(pair_hwnd, if show_pair { SW_SHOW } else { SW_HIDE });
-    let _ = EnableWindow(pair_hwnd, show_pair);
-    let _ = InvalidateRect(pair_hwnd, None, TRUE);
-
-    let disc_hwnd = GetDlgItem(hwnd, IDC_DISCONNECT_DEVICE as i32);
-    if !disc_hwnd.0.is_null() {
-        let show_disc = show_pair && is_paired(&st.config);
-        let _ = ShowWindow(disc_hwnd, if show_disc { SW_SHOW } else { SW_HIDE });
-        let _ = EnableWindow(disc_hwnd, show_disc);
-        let _ = InvalidateRect(disc_hwnd, None, TRUE);
+    let shown = st.pair_cancel.is_none() && !setup_guide_on(st);
+    let reconnect = shown && !st.bridge_conn_ok && !st.connecting;
+    let layout = bridge_layout_at(st.bridge_rect.top, st.inner_w);
+    let x = if reconnect {
+        layout.pair_btn_x + BRIDGE_PAIR_BTN_W + PAD
+    } else {
+        layout.menu_btn_x
+    };
+    SetWindowPos(menu, None, M + x, layout.btn_y, 0, 0, SWP_NOZORDER | SWP_NOSIZE).ok();
+    for (button, show) in [(GetDlgItem(hwnd, IDC_PAIR_DEVICE as i32), reconnect), (menu, shown)] {
+        let _ = ShowWindow(button, if show { SW_SHOW } else { SW_HIDE });
     }
+}
+
+/// Whether the mouse is on the folder icon, path or size.
+unsafe fn over_folder(hwnd: HWND) -> bool {
+    let st = state_ptr(hwnd);
+    if st.is_null() || (*st).bridge_rect.bottom <= (*st).bridge_rect.top {
+        return false;
+    }
+    let mut pt = POINT::default();
+    if GetCursorPos(&mut pt).is_err() || !ScreenToClient(hwnd, &mut pt).as_bool() {
+        return false;
+    }
+    let layout = bridge_layout_at((*st).bridge_rect.top, (*st).inner_w);
+    let area = offset_rect_x(layout.left_path, (*st).bridge_rect.left);
+    (area.left..area.right).contains(&pt.x) && (layout.left_tile.top..layout.left_size.bottom).contains(&pt.y)
+}
+
+unsafe fn update_pair_button_enabled(hwnd: HWND) {
+    place_server_buttons(hwnd);
     refresh_setup_guide(hwnd);
 }
 

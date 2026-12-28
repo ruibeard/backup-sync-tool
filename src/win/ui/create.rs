@@ -81,15 +81,11 @@ unsafe fn on_create(hwnd: HWND) {
         sync_anim_frame: 0,
         remote_folder_from_xd,
         detected_customer: None,
-        server_tooltip: HWND(std::ptr::null_mut()),
-        server_tooltip_text: Vec::new(),
         bridge_rect: RECT::default(),
         bridge_progress_rect: RECT::default(),
         bridge_sync_head: String::new(),
-        bridge_sync_meta: String::new(),
         bridge_conn_label: String::new(),
         bridge_conn_ok: false,
-        bridge_btn_y: 0,
         bridge_icon_pc,
         bridge_icon_cloud,
         inner_w: INNER_W,
@@ -245,8 +241,6 @@ unsafe fn build_ui(
 
     // ── Hero bridge (connection + sync band) ──────────────────────────────────
     {
-        install_server_tooltip(hwnd, hi);
-
         y = layout_bridge_section(hwnd, hi, cfg, y, hf_bridge);
         update_bridge_display(hwnd);
     }
@@ -269,29 +263,16 @@ unsafe fn build_ui(
 
     // ── RECENT ACTIVITY ───────────────────────────────────────────────────────
     {
-        let sub_w = 180;
         mkstatic(
             hwnd,
             hi,
             IDC_ACTIVITY_HDR,
-            "ACTIVITY",
+            "ACTIVITY · LAST 24 HOURS",
             M,
             y,
-            INNER_W - sub_w - PAD,
+            INNER_W,
             HDR_H,
             hf_hdr,
-        );
-        mkstatic_align(
-            hwnd,
-            hi,
-            IDC_ACTIVITY_SUBHDR,
-            &activity_subhdr_text(),
-            M + INNER_W - sub_w,
-            y,
-            sub_w,
-            HDR_H,
-            hf_small,
-            SS_RIGHT,
         );
         y += HDR_H + PAD;
 
@@ -689,57 +670,6 @@ unsafe fn mklb(
     c
 }
 
-unsafe fn install_server_tooltip(hwnd: HWND, hi: HINSTANCE) {
-    let tooltip = CreateWindowExW(
-        WINDOW_EX_STYLE::default(),
-        TOOLTIPS_CLASSW,
-        w!(""),
-        WS_POPUP | WINDOW_STYLE(TTS_ALWAYSTIP),
-        0,
-        0,
-        0,
-        0,
-        hwnd,
-        HMENU(std::ptr::null_mut()),
-        hi,
-        None,
-    );
-    if tooltip.0.is_null() {
-        return;
-    }
-
-    let st = stmut(hwnd);
-    st.server_tooltip = tooltip;
-    st.server_tooltip_text = server_tooltip_text(&st.config)
-        .encode_utf16()
-        .chain(std::iter::once(0))
-        .collect();
-
-    for target_id in [IDC_PAIR_DEVICE, IDC_DISCONNECT_DEVICE] {
-        let target = GetDlgItem(hwnd, target_id as i32);
-        if target.0.is_null() {
-            continue;
-        }
-        let mut ti = TTTOOLINFOW {
-            cbSize: std::mem::size_of::<TTTOOLINFOW>() as u32,
-            uFlags: TTF_IDISHWND | TTF_SUBCLASS,
-            hwnd,
-            uId: target.0 as usize,
-            rect: RECT::default(),
-            hinst: hi,
-            lpszText: PWSTR(st.server_tooltip_text.as_mut_ptr()),
-            lParam: LPARAM(0),
-            lpReserved: std::ptr::null_mut(),
-        };
-        SendMessageW(
-            tooltip,
-            TTM_ADDTOOLW,
-            WPARAM(0),
-            LPARAM((&mut ti as *mut TTTOOLINFOW) as isize),
-        );
-    }
-}
-
 struct FooterMetaLayout {
     version_x: i32,
     version_w: i32,
@@ -843,18 +773,9 @@ unsafe fn layout_bridge_section(
 ) -> i32 {
     let st = state_ptr(hwnd);
     let inner_w = (*st).inner_w;
-    let paired = is_paired(cfg);
-    let pairing_active = (*st).pair_cancel.is_some();
-    let pair_label = if paired {
-        "Reconnect"
-    } else {
-        "Connect Server"
-    };
-
     let layout = bridge_layout_at(y, inner_w);
     let show_band = bridge_show_sync_band(&*st);
     let card_h = layout.height;
-    let local_folder_valid = watch_folder_is_valid(&cfg.watch_folder);
 
     (*st).bridge_rect = RECT {
         left: M,
@@ -862,8 +783,6 @@ unsafe fn layout_bridge_section(
         right: M + inner_w,
         bottom: y + card_h,
     };
-
-    (*st).bridge_btn_y = layout.btn_y;
 
     let place_btn =
         |hwnd: HWND, hi: HINSTANCE, id: u16, label: &str, x: i32, by: i32, w: i32, h: i32| {
@@ -883,84 +802,29 @@ unsafe fn layout_bridge_section(
             }
         };
 
-    if local_folder_valid {
-        place_btn(
-            hwnd,
-            hi,
-            IDC_OPEN_LOCAL_FOLDER,
-            "Open",
-            M + layout.open_btn_x,
-            layout.open_btn_y,
-            layout.open_btn_w,
-            BRIDGE_BTN_H,
-        );
-        place_btn(
-            hwnd,
-            hi,
-            IDC_BROWSE_LOCAL,
-            "Choose",
-            M + layout.browse_btn_x,
-            layout.btn_y,
-            layout.browse_btn_w,
-            BRIDGE_BTN_H,
-        );
-    } else {
-        let left_w = layout.left_path.right - layout.left_path.left;
-        let choose_w = BRIDGE_PAIR_BTN_W.min(left_w);
-        place_btn(
-            hwnd,
-            hi,
-            IDC_BROWSE_LOCAL,
-            "Choose folder",
-            M + layout.left_path.left + (left_w - choose_w) / 2,
-            layout.btn_y,
-            choose_w,
-            BRIDGE_BTN_H,
-        );
-        let _ = ShowWindow(GetDlgItem(hwnd, IDC_OPEN_LOCAL_FOLDER as i32), SW_HIDE);
-    }
-
-    if paired {
-        place_btn(
-            hwnd,
-            hi,
-            IDC_PAIR_DEVICE,
-            pair_label,
-            M + layout.reconnect_btn_x,
-            layout.btn_y,
-            layout.reconnect_btn_w,
-            BRIDGE_BTN_H,
-        );
-        place_btn(
-            hwnd,
-            hi,
-            IDC_DISCONNECT_DEVICE,
-            "Disconnect",
-            M + layout.disconnect_btn_x,
-            layout.btn_y,
-            layout.disconnect_btn_w,
-            BRIDGE_BTN_H,
-        );
-        if pairing_active {
-            let _ = ShowWindow(GetDlgItem(hwnd, IDC_PAIR_DEVICE as i32), SW_HIDE);
-            let _ = ShowWindow(GetDlgItem(hwnd, IDC_DISCONNECT_DEVICE as i32), SW_HIDE);
-        }
-    } else {
-        place_btn(
-            hwnd,
-            hi,
-            IDC_PAIR_DEVICE,
-            pair_label,
-            M + layout.pair_btn_x,
-            layout.btn_y,
-            layout.pair_btn_w,
-            BRIDGE_BTN_H,
-        );
-        if pairing_active {
-            let _ = ShowWindow(GetDlgItem(hwnd, IDC_PAIR_DEVICE as i32), SW_HIDE);
-        }
-        let _ = ShowWindow(GetDlgItem(hwnd, IDC_DISCONNECT_DEVICE as i32), SW_HIDE);
-    }
+    // One button per side, as on macOS: change the folder; server actions.
+    place_btn(
+        hwnd,
+        hi,
+        IDC_BROWSE_LOCAL,
+        if watch_folder_is_valid(&cfg.watch_folder) { "Change…" } else { "Choose…" },
+        M + layout.browse_btn_x,
+        layout.btn_y,
+        BRIDGE_BROWSE_BTN_W,
+        BRIDGE_BTN_H,
+    );
+    place_btn(
+        hwnd,
+        hi,
+        IDC_PAIR_DEVICE,
+        "Reconnect Server",
+        M + layout.pair_btn_x,
+        layout.btn_y,
+        BRIDGE_PAIR_BTN_W,
+        BRIDGE_BTN_H,
+    );
+    place_btn(hwnd, hi, IDC_SERVER_MENU, "⋯", 0, layout.btn_y, BRIDGE_MENU_BTN_W, BRIDGE_BTN_H);
+    place_server_buttons(hwnd);
 
     y += card_h;
     if show_band {
@@ -993,64 +857,4 @@ unsafe fn layout_bridge_section(
 
     y += GAP;
     y
-}
-
-fn server_tooltip_text(cfg: &Config) -> String {
-    let control = if cfg.pair_api_base.trim().is_empty() {
-        "not configured".to_string()
-    } else {
-        cfg.pair_api_base.trim().to_string()
-    };
-    let folder = if cfg.customer.trim().is_empty() {
-        "waiting for Laravel approval"
-    } else {
-        cfg.customer.trim()
-    };
-    let mut lines = vec![
-        format!("Control plane: {control}"),
-        format!("Destination: {folder}"),
-    ];
-    if let Some(approved_at) = cfg.server_approved_at.as_deref().and_then(non_empty_str) {
-        lines.push(format!("Approved: {approved_at}"));
-    }
-    lines.join("\n")
-}
-
-fn non_empty_str(value: &str) -> Option<&str> {
-    let trimmed = value.trim();
-    (!trimmed.is_empty()).then_some(trimmed)
-}
-
-unsafe fn update_server_tooltip(hwnd: HWND) {
-    let st = stmut(hwnd);
-    if st.server_tooltip.0.is_null() {
-        return;
-    }
-    st.server_tooltip_text = server_tooltip_text(&st.config)
-        .encode_utf16()
-        .chain(std::iter::once(0))
-        .collect();
-    for target_id in [IDC_PAIR_DEVICE, IDC_DISCONNECT_DEVICE] {
-        let target = GetDlgItem(hwnd, target_id as i32);
-        if target.0.is_null() {
-            continue;
-        }
-        let mut ti = TTTOOLINFOW {
-            cbSize: std::mem::size_of::<TTTOOLINFOW>() as u32,
-            uFlags: TTF_IDISHWND | TTF_SUBCLASS,
-            hwnd,
-            uId: target.0 as usize,
-            rect: RECT::default(),
-            hinst: HINSTANCE(std::ptr::null_mut()),
-            lpszText: PWSTR(st.server_tooltip_text.as_mut_ptr()),
-            lParam: LPARAM(0),
-            lpReserved: std::ptr::null_mut(),
-        };
-        SendMessageW(
-            st.server_tooltip,
-            TTM_UPDATETIPTEXTW,
-            WPARAM(0),
-            LPARAM((&mut ti as *mut TTTOOLINFOW) as isize),
-        );
-    }
 }

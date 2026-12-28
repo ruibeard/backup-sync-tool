@@ -80,7 +80,7 @@ pub struct StatusSnapshot {
     /// The engine is comparing files (no transfer yet).
     pub checking: bool,
     pub paused: bool,
-    /// "Upload 2.0 GB · 5 MB/s   Download 10 GB · 20 MB/s", or empty.
+    /// "Upload 2.0 GB left · 5 MB/s   Download 10 GB left · 20 MB/s", or empty.
     pub transfer_detail: String,
     /// "Comparing 120 of 3400 files · …" while hashing, or empty.
     pub check_detail: String,
@@ -703,7 +703,7 @@ fn paint(ui: &Widgets, s: &StatusSnapshot) {
         } else {
             s.folder_label.as_str()
         };
-        ("checkmark.icloud.fill", crate::macos::brand::green(), title, "Connected")
+        ("checkmark.icloud.fill", crate::macos::brand::green(), title, s.server_status.as_str())
     } else {
         let detail = if lower.contains("pair")
             || lower.contains("reconnect")
@@ -760,7 +760,9 @@ fn paint(ui: &Widgets, s: &StatusSnapshot) {
         "Paused".to_string()
     } else if !s.paired || (!s.connected && !s.connecting) {
         detail.to_string()
-    } else if s.checking || s.connecting {
+    } else if s.connecting {
+        "Connecting…".to_string()
+    } else if s.checking {
         "Checking…".to_string()
     } else if moving {
         format!("Syncing {} file(s)", s.need_files)
@@ -1135,7 +1137,7 @@ fn build(mtm: MainThreadMarker) -> Widgets {
     main.addSubview(&folder_icon);
 
     let text_x = PAD + 44.0;
-    let right_w = 150.0;
+    let right_w = 170.0;
     let more_w = 28.0;
     let text_w = inner - 44.0 - right_w - more_w - 16.0;
     let watch = label(mtm, "", rect(text_x, top(16.0, 18.0), text_w, 18.0), 13.0, true);
