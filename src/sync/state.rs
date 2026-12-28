@@ -22,7 +22,7 @@ pub struct SyncState {
 pub struct Synced {
     pub etag: String,
     pub size: u64,
-    /// Local mtime in nanoseconds (UNIX).
+    /// Local mtime in nanoseconds (UNIX). 0: only in the bucket, not here.
     pub mtime_ns: u64,
 }
 
@@ -48,6 +48,15 @@ impl SyncState {
         }
         state.root = root.to_string();
         state
+    }
+
+    /// Count and bytes of the files on this computer, without the bucket-only
+    /// ones a backup folder notes.
+    pub fn on_disk(&self) -> (u64, u64) {
+        self.files
+            .values()
+            .filter(|f| f.mtime_ns != 0)
+            .fold((0, 0), |(n, bytes), f| (n + 1, bytes + f.size))
     }
 
     pub fn save(&self, path: &Path) -> Result<(), String> {

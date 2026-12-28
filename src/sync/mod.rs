@@ -231,10 +231,7 @@ impl Reporter {
 
     /// Files and bytes in the folder, sent only when they change.
     fn folder_size(&mut self, state: &SyncState) {
-        let size = (
-            state.files.len() as u64,
-            state.files.values().map(|f| f.size).sum(),
-        );
+        let size = state.on_disk();
         if self.last_size == Some(size) {
             return;
         }
@@ -328,7 +325,7 @@ fn run_loop(cfg: Config, stop: Arc<AtomicBool>, mut reporter: Reporter) {
                     }
                 }
                 reporter.folder_size(&state);
-                reporter.status(true, "idle", state.files.len(), 0, 0, Transfer::default());
+                reporter.status(true, "idle", state.on_disk().0 as usize, 0, 0, Transfer::default());
                 if outcome.retry {
                     dirty.store(true, Ordering::Release);
                 }
@@ -349,7 +346,7 @@ fn run_loop(cfg: Config, stop: Arc<AtomicBool>, mut reporter: Reporter) {
                 reporter.status(
                     false,
                     folder_state,
-                    state.files.len(),
+                    state.on_disk().0 as usize,
                     0,
                     0,
                     Transfer::default(),
@@ -425,7 +422,8 @@ fn decide(
         }
         (None, Some(_), None) => Decision::Download,
         (None, Some(r), Some(t)) => {
-            if r.etag == t.etag {
+            // Mtime 0: noted by a backup folder, never here, so not deleted here.
+            if r.etag == t.etag && t.mtime_ns != 0 {
                 Decision::DeleteRemote
             } else {
                 Decision::Download
@@ -441,8 +439,7 @@ fn decide(
 /// gone from the bucket uploads again; a changed local file always uploads.
 fn backup_only(decision: Decision) -> Decision {
     match decision {
-        Decision::Download => Decision::Record,
-        Decision::DeleteRemote => Decision::Skip,
+        Decision::Download | Decision::DeleteRemote => Decision::Record,
         Decision::DeleteLocal => Decision::Upload,
         Decision::Compare(Different::NewerWins) => Decision::Compare(Different::Upload),
         other => other,
@@ -540,7 +537,7 @@ fn sync_round(
     // When the window already shows "All synced", keep it: a re-scan after
     // a bucket change or our own download finds nothing most times. The
     // hashing and the transfers below show their own progress.
-    let local = state.files.len();
+    let local = state.on_disk().0 as usize;
     if !reporter.shows_idle() {
         reporter.status(true, "scanning", local, 0, 0, Transfer::default());
     }
@@ -799,15 +796,15 @@ fn make_plan(
             Decision::DeleteLocal => plan.local_deletes.push(rel.clone()),
             Decision::Record => {
                 let r = &remote[rel];
-                state.files.insert(
-                    rel.clone(),
-                    Synced {
-                        etag: r.etag.clone(),
-                        size: local.map_or(r.size, |l| l.size),
-                        mtime_ns: local.map_or(0, |l| l.mtime_ns),
-                    },
-                );
-                out.changed = true;
+                let noted = Synced {
+                    etag: r.etag.clone(),
+                    size: local.map_or(r.size, |l| l.size),
+                    mtime_ns: local.map_or(0, |l| l.mtime_ns),
+                };
+                if state.files.get(rel) != Some(&noted) {
+                    state.files.insert(rel.clone(), noted);
+                    out.changed = true;
+                }
             }
             Decision::Forget => {
                 state.files.remove(rel);
@@ -1864,8 +1861,8 @@ mod tests {
         let r_same = remote("aa");
         let r_new = remote("bb");
         let backup = |tip, local, remote| backup_only(decide(tip, local, remote, false));
-        // Deleted here: the bucket keeps it.
-        assert_eq!(backup(Some(&t), None, Some(&r_same)), Decision::Skip);
+        // Deleted here: the bucket keeps it, noted as bucket-only.
+        assert_eq!(backup(Some(&t), None, Some(&r_same)), Decision::Record);
         // In the bucket only: noted, never downloaded.
         assert_eq!(backup(None, None, Some(&r_new)), Decision::Record);
         assert_eq!(backup(Some(&t), same, Some(&r_new)), Decision::Record);
@@ -1877,6 +1874,39 @@ mod tests {
             Decision::Compare(Different::Upload)
         );
         assert_eq!(backup(None, same, None), Decision::Upload);
+    }
+
+    #[test]
+    fn backup_switched_to_sync_downloads_bucket_only_files() {
+        let noted = Synced {
+            mtime_ns: 0,
+            ..tip("aa")
+        };
+        let r = remote("aa");
+        assert_eq!(decide(Some(&noted), None, Some(&r), false), Decision::Download);
+        assert_eq!(
+            backup_only(decide(Some(&noted), None, Some(&r), false)),
+            Decision::Record
+        );
+        // A file that was here and is gone was deleted here.
+        assert_eq!(
+            decide(Some(&tip("aa")), None, Some(&r), false),
+            Decision::DeleteRemote
+        );
+    }
+
+    #[test]
+    fn folder_size_leaves_out_bucket_only_files() {
+        let mut state = SyncState::default();
+        let synced = |size, mtime_ns| Synced {
+            etag: "e".into(),
+            size,
+            mtime_ns,
+        };
+        state.files.insert("bucket-only.zip".into(), synced(500, 0));
+        assert_eq!(state.on_disk(), (0, 0));
+        state.files.insert("here.zip".into(), synced(20, 1));
+        assert_eq!(state.on_disk(), (1, 20));
     }
 
     #[test]
