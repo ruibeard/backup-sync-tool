@@ -295,15 +295,15 @@ pub struct AppSnapshot {
     pub synced_at: u64,
     /// Total size of the synced folder, from the engine's last round.
     pub folder_bytes: u64,
-    /// A backup folder: this device never downloads.
+    /// A backup folder: only files uploaded on the site come down.
     pub upload_only: bool,
 }
 
 impl AppSnapshot {
-    /// The server line while connected; says when files only go up.
+    /// The server line while connected; says when this is a backup folder.
     pub fn connected_label(&self) -> &'static str {
         if self.upload_only {
-            "Connected · upload only"
+            "Connected · backup folder"
         } else {
             "Connected"
         }

@@ -68,6 +68,24 @@ if ($errors = $request->session()->get('errors')) {
     exit(1);
 }
 PHP
+
+  # Upload one file as a web admin would. Args: Laravel root, place, folder, file.
+  cat >"$WORK/upload.php" <<'PHP'
+<?php
+[$_, $root, $loc, $dir, $file] = $argv;
+require $root.'/vendor/autoload.php';
+$app = require $root.'/bootstrap/app.php';
+$app->make(Illuminate\Contracts\Console\Kernel::class)->bootstrap();
+$request = Illuminate\Http\Request::create('/files/upload', 'POST', ['loc' => $loc, 'dir' => $dir], [], [
+    'file' => new Illuminate\Http\UploadedFile($file, basename($file), 'text/plain', null, true),
+]);
+$app->instance('request', $request);
+$response = $app->call([$app->make(App\Http\Controllers\HomeFileController::class), 'upload'], ['request' => $request]);
+if ($response->getStatusCode() !== 200) {
+    fwrite(STDERR, $response->getContent().PHP_EOL);
+    exit(1);
+}
+PHP
 }
 
 pair_start() {
@@ -116,6 +134,9 @@ else
   B=$(pair_local B) || { echo "Pairing B failed"; exit 1; }
   C=$(pair_local C XDPT.99999_E2E-Backup backup) || { echo "Pairing C failed"; exit 1; }
   export BST_E2E_C_TOKEN=$(jq -r .device_token <<<"$C")
+  printf 'from the site' >"$WORK/from-site.txt"
+  php "$WORK/upload.php" "$LARAVEL_ROOT" "xd:$(jq -r .customer <<<"$C")" docs "$WORK/from-site.txt" \
+    || { echo "Site upload failed"; exit 1; }
 fi
 
 export BST_E2E_API="$API"

@@ -67,7 +67,7 @@ fn is_ignored_path(rel: &str) -> bool {
 }
 
 /// Quiet wait between two listings. A sync folder looks often, for changes
-/// from other devices; a backup folder has nothing to receive.
+/// from other devices; a backup folder only receives uploads from the site.
 const SYNC_POLL: Duration = Duration::from_secs(4);
 const BACKUP_POLL: Duration = Duration::from_secs(60);
 const MAX_POLL: Duration = Duration::from_secs(120);
@@ -419,6 +419,15 @@ impl Local {
             etag: etag.into(),
             size: self.size,
             mtime_ns: self.mtime_ns,
+            sent: None,
+        }
+    }
+
+    /// The state entry for a bucket file this device has dealt with.
+    fn received(self, remote: &RemoteFile) -> Synced {
+        Synced {
+            sent: remote.sent.clone(),
+            ..self.synced(&*remote.etag)
         }
     }
 }
@@ -488,11 +497,21 @@ fn decide(
     }
 }
 
-/// A backup folder only uploads: what the bucket has that this device lacks
-/// is noted, not downloaded; a local delete leaves the bucket copy; a file
-/// gone from the bucket uploads again; a changed local file always uploads.
-fn backup_only(decision: Decision) -> Decision {
+/// True when the site has an upload of this file that this device has not
+/// received yet.
+fn newly_sent(tip: Option<&Synced>, remote: Option<&RemoteFile>) -> bool {
+    remote.is_some_and(|r| r.sent.is_some() && tip.is_none_or(|t| t.sent != r.sent))
+}
+
+/// A backup folder uploads: what the bucket has that this device lacks is
+/// noted, not downloaded; a local delete leaves the bucket copy; a file gone
+/// from the bucket uploads again; a changed local file always uploads. Only a
+/// new upload from the site comes down, once.
+fn backup_only(decision: Decision, newly_sent: bool) -> Decision {
     match decision {
+        Decision::Skip | Decision::Download | Decision::DeleteRemote if newly_sent => {
+            Decision::Download
+        }
         Decision::Download | Decision::DeleteRemote => Decision::Record,
         Decision::DeleteLocal => Decision::Upload,
         Decision::Compare(Different::NewerWins) => Decision::Compare(Different::Upload),
@@ -510,7 +529,9 @@ fn remote_differs(
     remote.keys().filter(|path| !under(path, unreadable)).count()
         != state.files.keys().filter(|path| !under(path, unreadable)).count()
         || remote.iter().any(|(path, file)| {
-            state.files.get(path).map(|t| &t.etag) != Some(&file.etag) && !under(path, unreadable)
+            let tip = state.files.get(path);
+            (tip.map(|t| &t.etag) != Some(&file.etag) || newly_sent(tip, Some(file)))
+                && !under(path, unreadable)
         })
 }
 
@@ -588,7 +609,7 @@ fn sync_round(
     reporter.upload_only(listing.backup);
     if ctx.backup.swap(listing.backup, Ordering::AcqRel) != listing.backup {
         logs::append(if listing.backup {
-            "sync: backup folder: upload only, deletes stay in the bucket"
+            "sync: backup folder: only site uploads come down, deletes stay in the bucket"
         } else {
             "sync: sync folder: two-way"
         });
@@ -861,7 +882,7 @@ fn make_plan(
         let tip = state.files.get(rel);
         let mut decision = decide(tip, local, remote.get(rel), keep_local);
         if backup {
-            decision = backup_only(decision);
+            decision = backup_only(decision, newly_sent(tip, remote.get(rel)));
         }
         if let (Some(t), Some(l), Decision::Skip | Decision::DeleteLocal) = (tip, local, decision) {
             if is_md5_etag(&t.etag) && t.size > 0 {
@@ -894,7 +915,7 @@ fn make_plan(
                 let r = &remote[rel];
                 let noted = local
                     .unwrap_or(Local { size: r.size, mtime_ns: 0 })
-                    .synced(&*r.etag);
+                    .received(r);
                 if state.files.get(rel) != Some(&noted) {
                     state.files.insert(rel.clone(), noted);
                     out.changed = true;
@@ -971,7 +992,7 @@ fn make_plan(
         let remote = &remote[rel];
         if md5.eq_ignore_ascii_case(&remote.etag) {
             // Same bytes on both sides: only remember it.
-            state.files.insert(rel.clone(), local.synced(&*remote.etag));
+            state.files.insert(rel.clone(), local.received(remote));
             out.changed = true;
             continue;
         }
@@ -1496,7 +1517,7 @@ impl Download {
             size: self.remote.size,
             mtime_ns: Local::read(abs).map_or(0, |l| l.mtime_ns),
         }
-        .synced(&*self.remote.etag)
+        .received(&self.remote)
     }
 }
 
@@ -1831,6 +1852,7 @@ mod tests {
             etag: etag.into(),
             size: 5,
             mtime_ns: 100,
+            sent: None,
         }
     }
 
@@ -1844,6 +1866,7 @@ mod tests {
             size: 5,
             etag: etag.into(),
             modified: "2026-01-02T03:04:05.000Z".into(),
+            sent: None,
         }
     }
 
@@ -1906,7 +1929,13 @@ mod tests {
         let edited = local(2);
         let r_same = remote("aa");
         let r_new = remote("bb");
-        let backup = |tip, local, remote| backup_only(decide(tip, local, remote, false));
+        fn backup(
+            tip: Option<&Synced>,
+            local: Option<Local>,
+            remote: Option<&RemoteFile>,
+        ) -> Decision {
+            backup_only(decide(tip, local, remote, false), newly_sent(tip, remote))
+        }
         // Deleted here: the bucket keeps it, noted as bucket-only.
         assert_eq!(backup(Some(&t), None, Some(&r_same)), Decision::Record);
         // In the bucket only: noted, never downloaded.
@@ -1920,6 +1949,39 @@ mod tests {
             Decision::Compare(Different::Upload)
         );
         assert_eq!(backup(None, same, None), Decision::Upload);
+
+        // Uploaded on the site: comes down when it is not here, or is here
+        // unchanged, also when this device noted it before it was marked.
+        let sent = |etag, at: &str| RemoteFile {
+            sent: Some(at.into()),
+            ..remote(etag)
+        };
+        let noted = Synced { mtime_ns: 0, ..tip("bb") };
+        let s_new = sent("bb", "T1");
+        assert_eq!(backup(None, None, Some(&s_new)), Decision::Download);
+        assert_eq!(backup(Some(&noted), None, Some(&s_new)), Decision::Download);
+        assert_eq!(backup(Some(&t), same, Some(&s_new)), Decision::Download);
+        assert_eq!(backup(Some(&tip("bb")), same, Some(&s_new)), Decision::Download);
+        // This computer's own new or edited file still wins.
+        assert_eq!(
+            backup(Some(&t), edited, Some(&s_new)),
+            Decision::Compare(Different::Upload)
+        );
+        assert_eq!(
+            backup(None, same, Some(&s_new)),
+            Decision::Compare(Different::Upload)
+        );
+        // Received once: it stays, and does not come back after a delete here.
+        let got = Synced { sent: s_new.sent.clone(), ..tip("bb") };
+        assert_eq!(backup(Some(&got), same, Some(&s_new)), Decision::Skip);
+        assert_eq!(backup(Some(&got), None, Some(&s_new)), Decision::Record);
+        let deleted = Synced { mtime_ns: 0, ..got };
+        assert_eq!(backup(Some(&deleted), None, Some(&s_new)), Decision::Record);
+        // The same file uploaded again on the site comes down again.
+        assert_eq!(
+            backup(Some(&deleted), None, Some(&sent("bb", "T2"))),
+            Decision::Download
+        );
     }
 
     #[test]
@@ -1931,7 +1993,7 @@ mod tests {
         let r = remote("aa");
         assert_eq!(decide(Some(&noted), None, Some(&r), false), Decision::Download);
         assert_eq!(
-            backup_only(decide(Some(&noted), None, Some(&r), false)),
+            backup_only(decide(Some(&noted), None, Some(&r), false), false),
             Decision::Record
         );
         // A file that was here and is gone was deleted here.
@@ -1948,6 +2010,7 @@ mod tests {
             etag: "e".into(),
             size,
             mtime_ns,
+            sent: None,
         };
         state.files.insert("bucket-only.zip".into(), synced(500, 0));
         assert_eq!(state.on_disk(), (0, 0));
@@ -1963,6 +2026,11 @@ mod tests {
         assert!(!remote_differs(&remote_map, &state, &BTreeMap::new()));
         remote_map.insert("a.txt".into(), remote("e2"));
         assert!(remote_differs(&remote_map, &state, &BTreeMap::new()));
+        let sent = RemoteFile { sent: Some("T1".into()), ..remote("e1") };
+        remote_map.insert("a.txt".into(), sent.clone());
+        assert!(remote_differs(&remote_map, &state, &BTreeMap::new()));
+        state.files.get_mut("a.txt").unwrap().sent = sent.sent;
+        assert!(!remote_differs(&remote_map, &state, &BTreeMap::new()));
         remote_map.clear();
         assert!(remote_differs(&remote_map, &state, &BTreeMap::new()));
     }
@@ -2153,6 +2221,7 @@ mod tests {
             etag: etag.into(),
             size,
             mtime_ns: 1,
+            sent: None,
         }
     }
 
@@ -2172,6 +2241,7 @@ mod tests {
                 size,
                 etag: etag.into(),
                 modified: "2026-01-02T03:04:05.000Z".into(),
+                sent: None,
             },
             local: None,
             keep_loser: false,
@@ -2301,7 +2371,17 @@ mod tests {
         fs::write(ctx.root.join("2026-12-01.zip"), b"backup one").unwrap();
         fs::write(ctx.root.join("2026-12-02.zip"), b"backup two").unwrap();
         sync(&mut st);
-        assert_eq!(listed(&ctx).len(), 2);
+        assert_eq!(listed(&ctx).len(), 3);
+
+        // The script uploaded this file on the site: it came down. Deleted
+        // here, it stays in the bucket and does not come back.
+        let from_site = ctx.root.join("docs/from-site.txt");
+        assert_eq!(fs::read(&from_site).unwrap(), b"from the site");
+        fs::remove_file(&from_site).unwrap();
+        sync(&mut st);
+        sync(&mut st);
+        assert!(!from_site.exists(), "a deleted site upload came back");
+        assert!(listed(&ctx).contains_key("docs/from-site.txt"));
 
         // 2. XD prunes an old backup: the bucket keeps it.
         fs::remove_file(ctx.root.join("2026-12-01.zip")).unwrap();

@@ -1,6 +1,6 @@
 # Backup Sync Tool
 
-Native Windows (7–11) and macOS (12+) clients for a self-hosted Dropbox / backup monitor (`box.rui.cam`): live two-way sync and upload-only XD backup folders, QR pairing, per-device tokens, server-side moves, and 30-day bucket version history.
+Native Windows (7–11) and macOS (12+) clients for a self-hosted Dropbox / backup monitor (`box.rui.cam`): live two-way sync and XD backup folders, QR pairing, per-device tokens, server-side moves, and 30-day bucket version history.
 
 Product & technical spec: [SPEC.md](SPEC.md).
 

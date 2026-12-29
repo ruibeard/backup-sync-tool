@@ -24,6 +24,9 @@ pub struct Synced {
     pub size: u64,
     /// Local mtime in nanoseconds (UNIX). 0: only in the bucket, not here.
     pub mtime_ns: u64,
+    /// `RemoteFile::sent` of the last site upload this device received.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sent: Option<String>,
 }
 
 impl SyncState {
@@ -95,6 +98,7 @@ mod tests {
             etag: "abcd".into(),
             size: 10,
             mtime_ns: 42,
+            sent: Some("T1".into()),
         };
         state.files.insert("a/b.txt".into(), synced.clone());
         state.save(&path).unwrap();
@@ -113,6 +117,7 @@ mod tests {
                 etag: "e".into(),
                 size: 1,
                 mtime_ns: 1,
+                sent: None,
             },
         );
         state.root = "/old".into();

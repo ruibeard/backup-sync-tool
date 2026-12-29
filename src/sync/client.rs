@@ -14,14 +14,18 @@ pub struct RemoteFile {
     pub etag: String,
     /// ISO 8601 UTC, e.g. `2026-01-02T03:04:05.000Z`.
     pub modified: String,
+    /// Backup folder: when this file was uploaded on the site. Each such
+    /// upload is downloaded once.
+    #[serde(default)]
+    pub sent: Option<String>,
 }
 
 /// The customer folder: its files, and whether it is a backup folder.
 #[derive(Debug, Clone)]
 pub struct Listing {
     pub files: Vec<RemoteFile>,
-    /// Backup folder: this device only uploads. It never downloads, and a
-    /// file deleted here stays in the bucket.
+    /// Backup folder: this device downloads only files uploaded on the site,
+    /// and a file deleted here stays in the bucket.
     pub backup: bool,
 }
 
@@ -235,11 +239,14 @@ mod tests {
     #[test]
     fn parses_file_list() {
         let body = json!({ "files": [
-            { "path": "a/b.txt", "size": 3, "etag": "abc", "modified": "2026-01-02T03:04:05.000Z" }
+            { "path": "a/b.txt", "size": 3, "etag": "abc", "modified": "2026-01-02T03:04:05.000Z" },
+            { "path": "c.txt", "size": 3, "etag": "abc", "modified": "2026-01-02T03:04:05.000Z", "sent": "T1" }
         ]});
         let files = parse_files(&body).unwrap();
         assert_eq!(files[0].path, "a/b.txt");
         assert_eq!(files[0].size, 3);
+        assert_eq!(files[0].sent, None);
+        assert_eq!(files[1].sent.as_deref(), Some("T1"));
         assert!(parse_files(&json!({})).is_err());
     }
 

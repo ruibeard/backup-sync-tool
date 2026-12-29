@@ -12,12 +12,12 @@ Branches: active development in `backup-sync-tool` happens on `main` (`old-main`
 
 | Decision | Choice |
 | --- | --- |
-| Folder kinds | **Sync folder**: full multi-device two-way live sync. **XD backup** (`mode = backup`): upload-only (see **Backup folders**) |
+| Folder kinds | **Sync folder**: full multi-device two-way live sync. **XD backup** (`mode = backup`): uploads, and receives only files uploaded on the site (see **Backup folders**) |
 | Conflicts | Last-writer-wins (no `.sync-conflict` copies); overwritten versions stay in bucket history for 30 days |
 | File layout | Whole files under `{bucket}/{customer}/{relative/path}` (no chunking, no hash names) |
 | Control plane | One Laravel site (`https://box.rui.cam`, alias `backup.rui.cam`): QR pairing, device tokens, revoke, signing, customer file/history UI |
 | Bytes host | One S3-compatible bucket (`SPACES_*` env in Laravel — DigitalOcean Spaces in prod, rclone locally). Desktop never picks vendor or holds store keys |
-| Version retention | 30 days via S3 bucket versioning (`php artisan storage:versioning`); backup folders prune uploads older than 365 days |
+| Version retention | 30 days via S3 bucket versioning (`php artisan storage:versioning`) |
 | Platforms | **Windows 7 SP1 x64 – Windows 11** (raw Win32 via `windows-rs`, Win7 import-audited) and **macOS 12+** (native AppKit menu bar app + `--daemon` LaunchAgent) |
 | Stack rules | Blocking `ureq` HTTP; no async runtime, AWS SDK, Electron, webview, egui, nwg, Syncthing, or WebDAV |
 
@@ -67,16 +67,19 @@ An empty listing after a non-empty sync never deletes local files; they upload a
 
 ### Backup folders (`mode = "backup"`)
 
-Each customer folder has a kind in Laravel's `folders` table (`backup` | `sync`; missing row defaults to `backup`). Admin picks the kind at approval (preselected as `backup` when Windows reports an XD licence) and can switch it on the customer page.
+The folder's name decides its kind: `xdpt-<number>…` is a backup folder, any other name is a sync folder.
 
 | Case | Sync folder | Backup folder |
 | --- | --- | --- |
 | New or changed local file | upload (newer wins) | upload; local copy always wins |
-| File in bucket only | download | noted in state, never downloaded |
+| File in bucket only | download | noted in state, not downloaded |
+| File uploaded on the site | download | downloaded once per upload, also over an unchanged local file; a new or edited local file wins |
 | Deleted locally | deleted from bucket | stays in bucket |
 | Gone from bucket, still local | deleted locally | uploads again |
 
-Laravel also enforces this: `sync/sign` refuses `DELETE` with `422` (not `401`/`403`), and `sync/move` with `from` copies without deleting the old key. `php artisan storage:prune-backups` (daily 03:30) prunes backup-folder files older than 365 days (+30 days versioning grace).
+Site uploads: Laravel writes a marker `_sent/{customer}/{path}` whose content is the file's ETag. `sync/files` returns `sent` (the marker's time) while the marker matches the file; the desktop stores the last `sent` it received per path, so a file deleted locally does not come back until it is uploaded on the site again.
+
+Laravel also enforces this: `sync/sign` refuses `DELETE` with `422` (not `401`/`403`), and `sync/move` with `from` copies without deleting the old key.
 
 ### Server-side moves & history reuse
 
@@ -196,7 +199,7 @@ Three scripts only (never launch from `target/debug` or `target/release`):
 | `./release.sh [version]` | Bumps the version (plain `2.0.1`, no year; numbers up to `2026.1.18` count as older), builds Win7 bundle on the Windows host (`ra668xps17`), builds + notarizes macOS app, tags `vX.Y.Z`, uploads **both** platforms to one GitHub release marked **Latest** (never pre-release) |
 
 - **Two-device e2e**: `./dev/e2e/two-device-sync.sh` (local rclone + Laravel on scratch SQLite, or `E2E_API=https://box.rui.cam` against prod) tests `two_device_sync_e2e` and `backup_folder_e2e`.
-- **Operator smoke** (Win7, current Windows, macOS): verify control plane URL matches `APP_URL`, pair, test two-way creates/edits/renames/offline edits/deletes/last-writer-wins (loser in 30-day history), backup-folder upload-only behavior, disconnect & re-pair, device revoke (`401`), and Laravel customer file/history view.
+- **Operator smoke** (Win7, current Windows, macOS): verify control plane URL matches `APP_URL`, pair, test two-way creates/edits/renames/offline edits/deletes/last-writer-wins (loser in 30-day history), backup-folder behavior (uploads; site uploads come down once), disconnect & re-pair, device revoke (`401`), and Laravel customer file/history view.
 
 ---
 
