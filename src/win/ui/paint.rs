@@ -351,7 +351,7 @@ unsafe fn draw_sync_band(hdc: HDC, rc: &RECT, st: &WndState) {
         if synced_at > 0 {
             let of_t = SelectObject(hdc, hf_detail);
             SetTextColor(hdc, COLORREF(C_STATUS_MUTED));
-            let text = format!("Last sync {}", activity_time_label(synced_at));
+            let text = format!("Last sync {}", time_label(synced_at));
             draw_text_w(hdc, &row1, &text, DT_RIGHT | DT_SINGLELINE | DT_VCENTER);
             SelectObject(hdc, of_t);
         }

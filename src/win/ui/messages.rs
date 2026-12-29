@@ -1,12 +1,8 @@
 // ── App messages ──────────────────────────────────────────────────────────────
-unsafe fn on_app_log(hwnd: HWND, lp: LPARAM) -> LRESULT {
-    let msg = Box::from_raw(lp.0 as *mut String);
-    apply_activity_log(hwnd, unix_now(), &msg);
-    LRESULT(0)
-}
+use crate::pairing::PairingErrorKind;
 
 unsafe fn on_app_snapshot(hwnd: HWND, lp: LPARAM) -> LRESULT {
-    let snapshot = Box::from_raw(lp.0 as *mut crate::app::AppSnapshot);
+    let snapshot = Box::from_raw(lp.0 as *mut std::sync::Arc<crate::app::AppSnapshot>);
     let state = match snapshot.work {
         crate::app::WorkState::Scanning => UiSyncState::Checking,
         crate::app::WorkState::Syncing => UiSyncState::Syncing,
@@ -29,9 +25,7 @@ unsafe fn on_app_snapshot(hwnd: HWND, lp: LPARAM) -> LRESULT {
             UiSyncState::Syncing => format!("Syncing {} file(s)...", snapshot.need_files),
             UiSyncState::Idle if snapshot.hub_connected => "All synced".into(),
             _ if st.connecting => "Connecting...".into(),
-            UiSyncState::Idle if snapshot.folder_state == "missing_folder" => {
-                "Watch folder not found".into()
-            }
+            UiSyncState::Idle if snapshot.folder_missing => "Watch folder not found".into(),
             UiSyncState::Idle => "Offline, retrying...".into(),
         };
         let cleared = snapshot.activity_epoch != st.activity_epoch;
@@ -46,7 +40,7 @@ unsafe fn on_app_snapshot(hwnd: HWND, lp: LPARAM) -> LRESULT {
         // Every line added since the last snapshot, oldest first.
         let fresh = snapshot.last_event_id.saturating_sub(st.last_event_id) as usize;
         let skip = snapshot.activity.len().saturating_sub(fresh);
-        let activity: Vec<(u64, String)> = snapshot.activity.iter().skip(skip).cloned().collect();
+        let activity: Vec<(u64, Activity)> = snapshot.activity.iter().skip(skip).cloned().collect();
         st.last_event_id = st.last_event_id.max(snapshot.last_event_id);
         (cleared, activity)
     };
@@ -157,9 +151,7 @@ unsafe fn on_app_connected(hwnd: HWND, wp: WPARAM) -> LRESULT {
 
 unsafe fn on_app_auth_failed(hwnd: HWND) -> LRESULT {
     let st = stmut(hwnd);
-    let _ = st.app.send(crate::app::AppCommand::EngineFailed(
-        "Sync credentials were rejected.".into(),
-    ));
+    let _ = st.app.send(crate::app::AppCommand::EngineFailed);
     if st.auth_failure_notified {
         return LRESULT(0);
     }
@@ -177,66 +169,39 @@ unsafe fn on_app_auth_failed(hwnd: HWND) -> LRESULT {
     LRESULT(0)
 }
 
-unsafe fn on_app_pair_result(hwnd: HWND, wp: WPARAM, lp: LPARAM) -> LRESULT {
-    if wp.0 != 1 {
-        let err = Box::from_raw(lp.0 as *mut PairError);
-        if err.pair_id != stmut(hwnd).pair_id {
-            return LRESULT(0);
-        }
-        let st = stmut(hwnd);
-        st.pair_cancel = None;
-        let qr_hwnd = st.pair_qr_hwnd;
-        if !qr_hwnd.0.is_null() && IsWindow(qr_hwnd).as_bool() {
-            DestroyWindow(qr_hwnd).ok();
-        }
-        restore_pair_idle_controls(hwnd);
-        if err.message.is_empty() {
-            stmut(hwnd)
-                .app
-                .send(crate::app::AppCommand::CancelPairing)
-                .ok();
+unsafe fn on_app_pair_result(hwnd: HWND, lp: LPARAM) -> LRESULT {
+    let PairResult { pair_id, result } = *Box::from_raw(lp.0 as *mut PairResult);
+    let st = stmut(hwnd);
+    if pair_id != st.pair_id {
+        return LRESULT(0);
+    }
+    st.pair_cancel = None;
+    st.app.send(crate::app::AppCommand::PairingEnded).ok();
+    let qr_hwnd = st.pair_qr_hwnd;
+    if !qr_hwnd.0.is_null() && IsWindow(qr_hwnd).as_bool() {
+        DestroyWindow(qr_hwnd).ok();
+    }
+    restore_pair_idle_controls(hwnd);
+
+    let prior_config = stmut(hwnd).config.clone();
+    let prior_was_paired = is_paired(&prior_config);
+    let pair = match result {
+        Ok(pair) => pair,
+        Err(err) if err.kind == PairingErrorKind::Cancelled => {
             update_bridge_display(hwnd);
             return LRESULT(0);
         }
-        if err.approval_received && is_paired(&stmut(hwnd).config) {
-            logs::append(&format!(
-                "Approved reconnect could not be activated: {}",
-                err.message
-            ));
+        Err(err) if err.kind == PairingErrorKind::ApprovalLost && prior_was_paired => {
+            logs::append(&format!("Approved reconnect could not be activated: {err}"));
             return on_app_auth_failed(hwnd);
         }
-        stmut(hwnd)
-            .app
-            .send(crate::app::AppCommand::PairFailed {
-                message: err.message.clone(),
-                retryable: true,
-            })
-            .ok();
-        notify_user_status(hwnd, &err.message);
-        let _ = SetForegroundWindow(hwnd);
-        return LRESULT(0);
-    }
-
-    let pair = Box::from_raw(lp.0 as *mut PairResult);
-    if pair.pair_id != stmut(hwnd).pair_id {
-        return LRESULT(0);
-    }
-    stmut(hwnd)
-        .app
-        .send(crate::app::AppCommand::PairApproved)
-        .ok();
-    let prior_config = stmut(hwnd).config.clone();
-    let prior_was_paired = is_paired(&prior_config);
-    {
-        let st = stmut(hwnd);
-        st.pair_cancel = None;
-        let qr_hwnd = st.pair_qr_hwnd;
-        if !qr_hwnd.0.is_null() && IsWindow(qr_hwnd).as_bool() {
-            DestroyWindow(qr_hwnd).ok();
+        Err(err) => {
+            notify_user_status(hwnd, &err.message);
+            let _ = SetForegroundWindow(hwnd);
+            return LRESULT(0);
         }
-        restore_pair_idle_controls(hwnd);
-        read_ctrls(hwnd, st);
-    }
+    };
+    read_ctrls(hwnd, stmut(hwnd));
     if !ensure_or_prompt_watch_folder(hwnd) {
         notify_user_status(
             hwnd,
@@ -270,11 +235,7 @@ unsafe fn on_app_pair_result(hwnd: HWND, wp: WPARAM, lp: LPARAM) -> LRESULT {
         st.remote_folder_from_xd = false;
         st.auth_failure_notified = false;
     }
-    apply_activity_log(
-        hwnd,
-        unix_now(),
-        &format!("! Destination approved: {}", pair.customer),
-    );
+    notify_user(hwnd, &format!("Destination approved: {}", pair.customer));
     match restart_sync_engine(hwnd) {
         Ok(()) => logs::append("Pairing complete; initial sync started."),
         Err(err) => {
@@ -322,28 +283,19 @@ unsafe fn on_app_pair_started(hwnd: HWND, lp: LPARAM) -> LRESULT {
     if started.pair_id != stmut(hwnd).pair_id {
         return LRESULT(0);
     }
-    let api_base = stmut(hwnd).config.pair_api_base.clone();
-    stmut(hwnd)
-        .app
-        .send(crate::app::AppCommand::PairStarted {
-            code: started.code.clone(),
-            approve_url: started.approve_url.clone(),
-            api_base,
-        })
-        .ok();
     update_pair_qr_window(hwnd, &started.code, &started.approve_url);
     LRESULT(0)
 }
 
 unsafe fn on_app_update(hwnd: HWND, wp: WPARAM, lp: LPARAM) -> LRESULT {
     let auto_install = wp.0 == 1;
-    let url = Box::from_raw(lp.0 as *mut String);
+    let update = Box::from_raw(lp.0 as *mut crate::updater::UpdateInfo);
     if auto_install {
         notify_user(hwnd, "Update available. Installing automatically...");
-        start_update_install(hwnd, *url);
+        start_update_install(hwnd, *update);
         return LRESULT(0);
     }
-    stmut(hwnd).update_url = Some(*url);
+    stmut(hwnd).update = Some(*update);
     let _ = ShowWindow(GetDlgItem(hwnd, IDC_UPDATE_LINK as i32), SW_SHOW);
     let _ = InvalidateRect(GetDlgItem(hwnd, IDC_UPDATE_LINK as i32), None, TRUE);
     LRESULT(0)

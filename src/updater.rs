@@ -20,11 +20,16 @@ struct GhRelease {
 struct GhAsset {
     name: String,
     browser_download_url: String,
+    /// `sha256:<hex>` of the file, from GitHub.
+    #[serde(default)]
+    digest: Option<String>,
 }
 
+#[derive(Clone)]
 pub struct UpdateInfo {
     pub version: String,
-    pub url: String,
+    url: String,
+    digest: Option<String>,
 }
 
 pub enum CheckResult {
@@ -58,6 +63,7 @@ pub fn check(current_version: &str) -> CheckResult {
     CheckResult::UpdateAvailable(UpdateInfo {
         version,
         url: asset.browser_download_url.clone(),
+        digest: asset.digest.clone(),
     })
 }
 
@@ -75,9 +81,9 @@ fn fetch_latest_release() -> Result<GhRelease, String> {
 fn find_asset_for_platform(assets: &[GhAsset]) -> Option<&GhAsset> {
     #[cfg(windows)]
     {
-        return assets
+        assets
             .iter()
-            .find(|a| a.name == "backupsynctool-windows-amd64.zip");
+            .find(|a| a.name == "backupsynctool-windows-amd64.zip")
     }
     #[cfg(target_os = "macos")]
     {
@@ -101,54 +107,38 @@ fn find_asset_for_platform(assets: &[GhAsset]) -> Option<&GhAsset> {
     }
 }
 
-pub fn download_and_replace(url: &str, progress: impl Fn(u8)) -> Result<(), String> {
-    let resp = ureq::get(url)
+/// Download the release, check it, swap the app and quit. Returns only on failure.
+pub fn download_and_replace(update: &UpdateInfo) -> Result<(), String> {
+    let mut buf = Vec::new();
+    ureq::get(&update.url)
         .set("User-Agent", "backup-sync-tool-updater")
         .timeout(std::time::Duration::from_secs(120))
         .call()
+        .map_err(|e| e.to_string())?
+        .into_reader()
+        .read_to_end(&mut buf)
         .map_err(|e| e.to_string())?;
-
-    let total = resp
-        .header("Content-Length")
-        .and_then(|v| v.parse::<u64>().ok())
-        .unwrap_or(0);
-
-    let mut reader = resp.into_reader();
-    let mut buf = Vec::new();
-    let mut downloaded: u64 = 0;
-    let mut chunk = [0u8; 65536];
-
-    loop {
-        let n = reader.read(&mut chunk).map_err(|e| e.to_string())?;
-        if n == 0 {
-            break;
-        }
-        buf.extend_from_slice(&chunk[..n]);
-        downloaded += n as u64;
-        if let Some(pct) = (downloaded * 100).checked_div(total) {
-            progress(pct as u8);
-        }
-    }
+    verify_digest(&buf, update.digest.as_deref())?;
 
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-
     #[cfg(windows)]
-    {
-        replace_windows(&exe, &buf)?;
-    }
+    replace_windows(&exe, &buf)?;
     #[cfg(target_os = "macos")]
-    {
-        replace_macos(&exe, url, &buf)?;
-    }
-    #[cfg(not(any(windows, target_os = "macos")))]
-    {
-        let _ = (exe, buf, url);
-        return Err("auto-update unsupported on this OS".into());
-    }
+    replace_macos(&exe, &buf)?;
+    std::process::exit(0);
+}
 
-    #[allow(unreachable_code)]
-    {
-        std::process::exit(0);
+/// The download must be the file GitHub holds, byte for byte. Releases from
+/// before GitHub stored digests have none to compare.
+fn verify_digest(buf: &[u8], digest: Option<&str>) -> Result<(), String> {
+    let Some(want) = digest.and_then(|d| d.strip_prefix("sha256:")) else {
+        return Ok(());
+    };
+    let got = hex::encode(ring::digest::digest(&ring::digest::SHA256, buf));
+    if got.eq_ignore_ascii_case(want) {
+        Ok(())
+    } else {
+        Err("The downloaded update is damaged. Try again later.".into())
     }
 }
 
@@ -190,27 +180,24 @@ fn replace_windows(exe: &Path, buf: &[u8]) -> Result<(), String> {
     std::fs::copy(exe, &old_app)
         .map_err(|error| format!("Could not stage app rollback copy: {error}"))?;
 
-    let bat = format!(
-        "@echo off\r\n\
+    // The path goes in through the environment: cmd reads a batch file in the
+    // old DOS code page, which breaks accents, and expands every "%" in it.
+    let bat = "@echo off\r\n\
          ping 127.0.0.1 -n 3 >nul\r\n\
          for /L %%i in (1,1,30) do (\r\n\
-           move /y \"%~dp0backupsynctool.exe\" \"{exe}\" >nul 2>&1 && goto app_done\r\n\
+           move /y \"%~dp0backupsynctool.exe\" \"%BST_APP%\" >nul 2>&1 && goto app_done\r\n\
            ping 127.0.0.1 -n 2 >nul\r\n\
          )\r\n\
-         goto rollback\r\n\
+         move /y \"%~dp0backupsynctool.old.exe\" \"%BST_APP%\" >nul 2>&1\r\n\
          :app_done\r\n\
-         start \"\" \"{exe}\"\r\n\
-         exit /b 0\r\n\
-         :rollback\r\n\
-         move /y \"%~dp0backupsynctool.old.exe\" \"{exe}\" >nul 2>&1\r\n\
-         start \"\" \"{exe}\"\r\n\
-         exit /b 12\r\n",
-        exe = exe.display(),
-    );
+         start \"\" \"%BST_APP%\"\r\n\
+         (goto) 2>nul & rmdir /s /q \"%~dp0\"\r\n";
     std::fs::write(&bat_path, bat).map_err(|e| e.to_string())?;
 
     std::process::Command::new("cmd")
-        .args(["/c", &bat_path.to_string_lossy()])
+        .arg("/c")
+        .arg(&bat_path)
+        .env("BST_APP", exe)
         .spawn()
         .map_err(|e| e.to_string())?;
     Ok(())
@@ -222,18 +209,10 @@ fn powershell_literal(path: &Path) -> String {
 }
 
 #[cfg(target_os = "macos")]
-fn replace_macos(exe: &Path, url: &str, buf: &[u8]) -> Result<(), String> {
-    if !url.contains(".tar.gz") && !looks_like_gzip(buf) {
-        return Err("The macOS update is not a complete app archive.".into());
-    }
-    let staged_app = if url.contains(".tar.gz") || looks_like_gzip(buf) {
-        extract_via_system_tar(buf)?
-    } else {
-        unreachable!()
-    };
-
+fn replace_macos(exe: &Path, buf: &[u8]) -> Result<(), String> {
+    let staged_app = extract_via_system_tar(buf)?;
     let app_root = macos_app_root(exe)?;
-    verify_macos_update_app(&staged_app)?;
+    verify_macos_update_app(&staged_app, &app_root)?;
 
     // Copy the verified bundle beside the installed app before exit. Both
     // final renames are then same-volume directory operations.
@@ -258,7 +237,7 @@ fn replace_macos(exe: &Path, url: &str, buf: &[u8]) -> Result<(), String> {
     if !status.success() {
         return Err("Could not stage the app update beside the installed app.".into());
     }
-    verify_macos_update_app(&prepared)?;
+    verify_macos_update_app(&prepared, &app_root)?;
 
     let stage = staged_app
         .parent()
@@ -288,11 +267,6 @@ fn replace_macos(exe: &Path, url: &str, buf: &[u8]) -> Result<(), String> {
         .spawn()
         .map_err(|e| e.to_string())?;
     Ok(())
-}
-
-#[cfg(target_os = "macos")]
-fn looks_like_gzip(buf: &[u8]) -> bool {
-    buf.len() >= 2 && buf[0] == 0x1f && buf[1] == 0x8b
 }
 
 #[cfg(target_os = "macos")]
@@ -343,21 +317,38 @@ fn macos_app_root(exe: &Path) -> Result<PathBuf, String> {
     Err("Auto-update requires the packaged Backup Sync Tool.app.".into())
 }
 
+/// The update must have a valid signature from the team that signed the
+/// installed app. A local build has no team: any valid signature will do.
 #[cfg(target_os = "macos")]
-fn verify_macos_update_app(app: &Path) -> Result<(), String> {
-    let desktop = app.join("Contents/MacOS/backupsynctool");
-    if !desktop.is_file() {
-        return Err("The macOS update bundle is missing backupsynctool.".into());
+fn verify_macos_update_app(app: &Path, installed: &Path) -> Result<(), String> {
+    let mut codesign = std::process::Command::new("codesign");
+    codesign.args(["--verify", "--strict"]);
+    if let Some(team) = signing_team(installed) {
+        codesign.arg(format!(
+            "-R=anchor apple generic and certificate leaf[subject.OU] = \"{team}\""
+        ));
     }
-    let signature = std::process::Command::new("codesign")
-        .args(["--verify", "--strict"])
+    let signature = codesign
         .arg(app)
         .status()
         .map_err(|error| format!("Could not verify the update signature: {error}"))?;
     if !signature.success() {
-        return Err("The macOS update app failed strict code-signature verification.".into());
+        return Err("The update is not signed by the maker of this app.".into());
     }
     Ok(())
+}
+
+/// Apple team that signed `app`; none for a local (ad-hoc) build.
+#[cfg(target_os = "macos")]
+fn signing_team(app: &Path) -> Option<String> {
+    let output = std::process::Command::new("codesign").arg("-dv").arg(app).output().ok()?;
+    parse_team(&String::from_utf8_lossy(&output.stderr))
+}
+
+#[cfg(target_os = "macos")]
+fn parse_team(details: &str) -> Option<String> {
+    let team = details.lines().find_map(|l| l.strip_prefix("TeamIdentifier="))?;
+    (team != "not set").then(|| team.to_string())
 }
 
 #[cfg(target_os = "macos")]
@@ -393,10 +384,7 @@ pub fn check_status_line(current_version: &str) -> String {
     match check(current_version) {
         CheckResult::UpToDate => "updater: up to date".into(),
         CheckResult::UpdateAvailable(info) => {
-            format!(
-                "updater: v{} available — choose [6] to install",
-                info.version
-            )
+            format!("updater: v{} available — open the app to install it", info.version)
         }
         CheckResult::Error(e) => format!("updater: check failed ({e})"),
     }
@@ -420,10 +408,26 @@ mod tests {
         assert!(!is_newer("2026.1.18", "2.0.0"));
     }
 
+    #[test]
+    fn a_damaged_download_is_refused() {
+        let abc = "sha256:BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD";
+        assert!(verify_digest(b"abc", Some(abc)).is_ok());
+        assert!(verify_digest(b"abd", Some(abc)).is_err());
+        assert!(verify_digest(b"abc", None).is_ok());
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn signing_team_is_read_from_codesign() {
+        assert_eq!(parse_team("Format=app\nTeamIdentifier=AB12CD34EF\n"), Some("AB12CD34EF".into()));
+        assert_eq!(parse_team("Signature=adhoc\nTeamIdentifier=not set\n"), None);
+    }
+
     fn asset(name: &str) -> GhAsset {
         GhAsset {
             name: name.into(),
             browser_download_url: format!("https://example.invalid/{name}"),
+            digest: None,
         }
     }
 

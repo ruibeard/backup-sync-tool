@@ -34,27 +34,13 @@ unsafe fn on_create(hwnd: HWND) {
         },
         watch_folder: (!cfg.watch_folder.trim().is_empty())
             .then(|| std::path::PathBuf::from(&cfg.watch_folder)),
-        pair_api_base: cfg.pair_api_base.clone(),
-        start_at_login: cfg.start_with_windows,
-        auto_update: cfg.auto_update,
-        folder_label: cfg.customer.clone(),
         ..crate::app::AppSnapshot::default()
     };
     let (app_controller, app_events) = crate::app::AppController::start(initial_app);
     let app_hwnd = hwnd.0 as isize;
     std::thread::spawn(move || {
-        while let Ok(event) = app_events.recv() {
-            if let crate::app::AppEvent::SnapshotChanged(snapshot) = event {
-                unsafe {
-                    PostMessageW(
-                        HWND(app_hwnd as *mut _),
-                        WM_APP_APP_SNAPSHOT,
-                        WPARAM(0),
-                        LPARAM(Box::into_raw(snapshot) as isize),
-                    )
-                    .ok();
-                }
-            }
+        for snapshot in app_events {
+            post_boxed(app_hwnd, WM_APP_APP_SNAPSHOT, 0, snapshot);
         }
     });
 
@@ -62,7 +48,7 @@ unsafe fn on_create(hwnd: HWND) {
         app: app_controller,
         config: cfg.clone(),
         sync_engine: None,
-        update_url: None,
+        update: None,
         connected: false,
         connecting: false,
         sync_status_text: if sync_configured {
@@ -185,15 +171,7 @@ unsafe fn on_create(hwnd: HWND) {
     {
         std::thread::spawn(move || {
             if let Some(detected) = crate::win::xd::detect_customer_hint() {
-                unsafe {
-                    PostMessageW(
-                        HWND(raw as *mut _),
-                        WM_APP_REMOTE_FOLDER,
-                        WPARAM(0),
-                        LPARAM(Box::into_raw(Box::new(detected)) as isize),
-                    )
-                    .ok();
-                }
+                post_boxed(raw, WM_APP_REMOTE_FOLDER, 0, detected);
             }
         });
     }
@@ -203,14 +181,7 @@ unsafe fn on_create(hwnd: HWND) {
         move || match crate::updater::check(env!("CARGO_PKG_VERSION")) {
         crate::updater::CheckResult::UpdateAvailable(info) => {
             crate::logs::append(&format!("Update available: v{}", info.version));
-            let url = Box::new(info.url);
-            PostMessageW(
-                HWND(raw as *mut _),
-                WM_APP_UPDATE,
-                WPARAM(if auto_update { 1 } else { 0 }),
-                LPARAM(Box::into_raw(url) as isize),
-            )
-            .ok();
+            post_boxed(raw, WM_APP_UPDATE, auto_update as usize, info);
         }
         crate::updater::CheckResult::UpToDate => {}
         crate::updater::CheckResult::Error(e) => {

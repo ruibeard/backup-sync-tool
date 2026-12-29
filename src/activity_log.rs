@@ -1,6 +1,7 @@
 //! The last 24 hours of finished activity rows, kept in one file so the list
 //! survives a restart. Both UIs read it. Lines are `<unix secs>\t<line>`.
 
+use crate::app::Activity;
 use std::io::Write;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -17,25 +18,15 @@ fn path() -> PathBuf {
     crate::paths::app_support_dir().join("activity.log")
 }
 
-/// True for a line that ends a row (done, failed, or a notice). Rows that
-/// still move are not kept.
-pub fn is_finished(line: &str) -> bool {
-    use crate::app::Activity;
-    matches!(
-        crate::app::parse_activity(line),
-        Some(Activity::File { done: true, .. } | Activity::Failed { .. } | Activity::Info(_))
-    )
-}
-
 /// Rows from the last 24 hours, oldest first.
-pub fn read() -> Vec<(u64, String)> {
+pub fn read() -> Vec<(u64, Activity)> {
     let cutoff = crate::app::unix_now().saturating_sub(KEEP_SECS);
     let text = std::fs::read_to_string(path()).unwrap_or_default();
-    let mut lines: Vec<(u64, String)> = text
+    let mut lines: Vec<(u64, Activity)> = text
         .lines()
         .filter_map(|l| {
             let (at, msg) = l.split_once('\t')?;
-            Some((at.parse().ok()?, msg.to_string()))
+            Some((at.parse().ok()?, Activity::parse(msg)?))
         })
         .filter(|(at, _)| *at >= cutoff)
         .collect();
@@ -45,7 +36,7 @@ pub fn read() -> Vec<(u64, String)> {
 }
 
 /// Rewrite the file with the last 24 hours only. Returns those rows.
-pub fn trim() -> Vec<(u64, String)> {
+pub fn trim() -> Vec<(u64, Activity)> {
     let lines = read();
     let path = path();
     if let Some(dir) = path.parent() {
@@ -66,13 +57,14 @@ pub fn clear() {
     APPENDS.store(0, Ordering::Relaxed);
 }
 
-pub fn append(at: u64, line: &str) {
+/// Add one finished line.
+pub fn append(at: u64, line: &Activity) {
     let path = path();
     if let Some(dir) = path.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
     if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
-        let _ = writeln!(f, "{at}\t{}", line.replace(['\n', '\r'], " "));
+        let _ = writeln!(f, "{at}\t{}", line.to_string().replace(['\n', '\r'], " "));
     }
     if APPENDS.fetch_add(1, Ordering::Relaxed) >= 1000 {
         trim();

@@ -63,10 +63,12 @@ pub struct StatusSnapshot {
     pub paired: bool,
     pub connected: bool,
     pub server_status: String,
+    /// The server does not accept this computer any more: pair again.
+    pub reconnect: bool,
     pub start_at_login: bool,
     pub auto_update: bool,
     /// Newest first, each with the Unix time it arrived.
-    pub activity_lines: Vec<(u64, String)>,
+    pub activity_lines: Vec<(u64, crate::app::Activity)>,
     /// Percent of each file moving now, by relative path.
     pub file_pct: std::collections::HashMap<String, u8>,
     pub syncing: bool,
@@ -436,39 +438,28 @@ fn cell_text(mtm: MainThreadMarker, col: &str, row: NSInteger) -> Retained<NSTex
 
 /// Activity lines (newest first) to rows, the same rules as Windows:
 /// one row per file with its latest state, files moving now on top.
-fn rows_from(lines: &[(u64, String)], file_pct: &std::collections::HashMap<String, u8>) -> Vec<Row> {
+fn rows_from(
+    lines: &[(u64, crate::app::Activity)],
+    file_pct: &std::collections::HashMap<String, u8>,
+) -> Vec<Row> {
+    use crate::app::Activity;
     let mut seen = std::collections::HashSet::new();
     let mut rows = Vec::new();
     for (at, line) in lines {
-        use crate::app::Activity;
-        let (kind, label, path) = match crate::app::parse_activity(line) {
-            Some(Activity::File { dir, done, path }) => (
-                RowKind::File(dir, done),
-                dir.label(done, crate::app::file_name(path)),
-                Some(path),
-            ),
-            Some(Activity::Waiting { dir, path }) => (
-                RowKind::File(dir, false),
-                format!("{} changed, will retry", crate::app::file_name(path)),
-                Some(path),
-            ),
-            Some(Activity::Failed { path, reason }) => (
-                RowKind::Error,
-                crate::app::failed_label(path, reason),
-                Some(path),
-            ),
-            Some(Activity::Info(m)) => (RowKind::Info, m.to_string(), None),
-            None => continue,
-        };
-        if let Some(p) = path {
-            if !seen.insert(p.to_string()) {
-                continue;
-            }
+        let path = line.path();
+        if path.is_some_and(|p| !seen.insert(p)) {
+            continue;
         }
-        let running = matches!(kind, RowKind::File(_, false));
+        let kind = match line {
+            Activity::File { dir, done, .. } => RowKind::File(*dir, *done),
+            Activity::Waiting { dir, .. } => RowKind::File(*dir, false),
+            Activity::Failed { .. } => RowKind::Error,
+            Activity::Info(_) => RowKind::Info,
+        };
+        let running = !line.is_finished();
         rows.push(Row {
             kind,
-            label,
+            label: line.label(),
             path: path.map(str::to_string),
             at: (!running).then_some(*at),
             pct: path.filter(|_| running).and_then(|p| file_pct.get(p)).copied(),
@@ -688,7 +679,6 @@ fn paint(ui: &Widgets, s: &StatusSnapshot) {
     let f = ui.size.frame();
     ui.change.setFrame(rect(f.origin.x + used, f.origin.y - 1.0, 64.0, 18.0));
 
-    let lower = s.server_status.to_ascii_lowercase();
     let (sym, tint, title, detail) = if s.connecting {
         let title = if s.folder_label.trim().is_empty() {
             "Server"
@@ -704,17 +694,7 @@ fn paint(ui: &Widgets, s: &StatusSnapshot) {
         };
         ("checkmark.icloud.fill", crate::macos::brand::green(), title, s.server_status.as_str())
     } else {
-        let detail = if lower.contains("pair")
-            || lower.contains("reconnect")
-            || lower.contains("connecting")
-            || lower.contains("offline")
-            || lower.contains("watch folder")
-        {
-            s.server_status.as_str()
-        } else {
-            "Not connected"
-        };
-        ("exclamationmark.icloud.fill", NSColor::systemRedColor(), "Server", detail)
+        ("exclamationmark.icloud.fill", NSColor::systemRedColor(), "Server", s.server_status.as_str())
     };
     if let Some(img) = NSImage::imageWithSystemSymbolName_accessibilityDescription(
         &NSString::from_str(sym),
@@ -742,7 +722,7 @@ fn paint(ui: &Widgets, s: &StatusSnapshot) {
     if ui.pair.frame() != pair_frame {
         ui.pair.setFrame(pair_frame);
     }
-    let pair_title = if s.paired || lower.contains("reconnect") {
+    let pair_title = if s.paired || s.reconnect {
         "Reconnect Server"
     } else {
         "Connect Server"

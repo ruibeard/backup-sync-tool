@@ -20,6 +20,8 @@ ureq = { version = "2", features = ["tls"] }
 # MD5 = S3 ETag, used to compare local files with the bucket
 md-5 = "0.10"
 hex = "0.4"
+# SHA-256 of a downloaded update (already built in through ureq's TLS)
+ring = "0.17"
 
 # Base64 for DPAPI blob serialisation
 base64 = "0.22"

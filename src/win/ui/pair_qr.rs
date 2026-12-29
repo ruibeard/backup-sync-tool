@@ -164,14 +164,7 @@ unsafe extern "system" fn pair_qr_wnd_proc(
                     if !st.ready {
                         return LRESULT(0);
                     }
-                    let _ = windows::Win32::UI::Shell::ShellExecuteW(
-                        Some(hwnd),
-                        w!("open"),
-                        &hstring(&st.approve_url),
-                        None,
-                        None,
-                        SW_SHOWNORMAL,
-                    );
+                    open_target(hwnd, &st.approve_url);
                 }
                 IDC_PAIR_QR_CANCEL => {
                     let st = pair_qr_state(hwnd);
@@ -366,10 +359,6 @@ unsafe fn pair_qr_change_server(hwnd: HWND) {
     {
         let parent_state = stmut(parent);
         parent_state.config.pair_api_base = normalized.clone();
-        parent_state
-            .app
-            .send(crate::app::AppCommand::SetPairApiBase(normalized.clone()))
-            .ok();
         if let Err(err) = crate::config::save(&parent_state.config) {
             let _ = SetWindowTextW(
                 GetDlgItem(hwnd, IDC_PAIR_QR_STATUS as i32),

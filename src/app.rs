@@ -8,7 +8,7 @@ use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, RwLock};
-use std::thread;
+use std::{fmt, thread};
 
 pub const MAX_RECENT_ACTIVITY: usize = 500;
 
@@ -17,31 +17,36 @@ pub enum ConnectionState {
     Disconnected,
     Connecting,
     Connected,
-    ReconnectRequired { reason: String },
+    ReconnectRequired,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum PairingState {
-    Idle,
-    Starting,
-    AwaitingApproval {
-        code: String,
-        approve_url: String,
-        api_base: String,
-    },
-    Applying,
-    Failed {
-        message: String,
-        retryable: bool,
-    },
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WorkState {
     Idle,
     Scanning,
     Syncing,
     PausedForReconnect,
+}
+
+/// What the sync engine is doing.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum EngineState {
+    #[default]
+    Idle,
+    Scanning,
+    Syncing,
+    /// The server does not answer.
+    Offline,
+    /// The watch folder is gone or can't be read.
+    MissingFolder,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct EngineStatus {
+    pub state: EngineState,
+    pub need_files: u64,
+    pub need_bytes: u64,
+    pub transfer: Transfer,
 }
 
 /// Size of the current sync round and its live speed.
@@ -67,21 +72,92 @@ pub struct Transfer {
     pub checked_bytes: u64,
 }
 
-/// What one activity line says. The engine writes the lines; both UIs read
-/// them with this, so the words stay the same on Windows and macOS.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Activity<'a> {
+/// One line of the activity list. `Display` writes the line kept in
+/// `activity.log`, and `parse` reads it back.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Activity {
     /// A file moving, or moved, in one direction.
     File {
         dir: Direction,
         done: bool,
-        path: &'a str,
+        path: String,
     },
     /// The file changed during the transfer; the next round tries again.
-    Waiting { dir: Direction, path: &'a str },
-    /// A file that could not sync, and why.
-    Failed { path: &'a str, reason: &'a str },
-    Info(&'a str),
+    Waiting { dir: Direction, path: String },
+    /// A file or folder that could not sync, and why.
+    Failed { path: String, reason: String },
+    Info(String),
+}
+
+impl fmt::Display for Activity {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Activity::File { dir, done, path } => write!(f, "{} {path}", dir.verb(*done)),
+            Activity::Waiting { dir, path } if *dir == Direction::Up => {
+                write!(f, "Waiting to upload {path}")
+            }
+            Activity::Waiting { path, .. } => write!(f, "Waiting to download {path}"),
+            Activity::Failed { path, reason } => write!(f, "Could not sync {path}: {reason}"),
+            Activity::Info(message) => write!(f, "! {message}"),
+        }
+    }
+}
+
+impl Activity {
+    pub fn parse(line: &str) -> Option<Self> {
+        if let Some(message) = line.strip_prefix("! ") {
+            return Some(Activity::Info(message.into()));
+        }
+        if let Some(path) = line.strip_prefix("Waiting to upload ") {
+            return Some(Activity::Waiting { dir: Direction::Up, path: path.into() });
+        }
+        if let Some(path) = line.strip_prefix("Waiting to download ") {
+            return Some(Activity::Waiting { dir: Direction::Down, path: path.into() });
+        }
+        if let Some(detail) = line.strip_prefix("Could not sync ") {
+            let (path, reason) = detail.split_once(": ").unwrap_or((detail, ""));
+            return Some(Activity::Failed { path: path.into(), reason: reason.into() });
+        }
+        let (verb, path) = line.split_once(' ')?;
+        Direction::ALL
+            .into_iter()
+            .flat_map(|dir| [(dir, true), (dir, false)])
+            .find(|(dir, done)| dir.verb(*done) == verb)
+            .map(|(dir, done)| Activity::File { dir, done, path: path.into() })
+    }
+
+    /// The file this line is about, relative to the watch folder.
+    pub fn path(&self) -> Option<&str> {
+        match self {
+            Activity::File { path, .. }
+            | Activity::Waiting { path, .. }
+            | Activity::Failed { path, .. } => Some(path),
+            Activity::Info(_) => None,
+        }
+    }
+
+    /// False while the file still moves or waits.
+    pub fn is_finished(&self) -> bool {
+        !matches!(self, Activity::File { done: false, .. } | Activity::Waiting { .. })
+    }
+
+    /// Row text, the same on Windows and macOS. A finished row is the file
+    /// name only: the arrow already says the direction.
+    pub fn label(&self) -> String {
+        let name = file_name(self.path().unwrap_or_default());
+        match self {
+            Activity::File { dir: Direction::DeletedRemote, .. } => {
+                format!("{name} (deleted on server)")
+            }
+            Activity::File { dir: Direction::DeletedLocal, .. } => format!("{name} (deleted here)"),
+            Activity::File { done: true, .. } => name.to_string(),
+            Activity::File { dir, .. } => format!("{} {name}", dir.verb(false)),
+            Activity::Waiting { .. } => format!("{name} changed, will retry"),
+            Activity::Failed { reason, .. } if reason.is_empty() => format!("Could not sync {name}"),
+            Activity::Failed { reason, .. } => format!("Could not sync {name}: {reason}"),
+            Activity::Info(message) => message.clone(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -97,6 +173,14 @@ pub enum Direction {
 }
 
 impl Direction {
+    const ALL: [Direction; 5] = [
+        Direction::Up,
+        Direction::Down,
+        Direction::DeletedRemote,
+        Direction::DeletedLocal,
+        Direction::Moved,
+    ];
+
     /// Arrow for upload, download and delete rows.
     pub fn icon(self) -> &'static str {
         match self {
@@ -107,16 +191,17 @@ impl Direction {
         }
     }
 
-    /// Row text. A finished row is the file name only: the arrow already
-    /// says the direction. "Uploading recipe.md" while it moves.
-    pub fn label(self, done: bool, name: &str) -> String {
+    /// First word of the activity line. Deletes only show when done.
+    pub fn verb(self, done: bool) -> &'static str {
         match (self, done) {
-            (Direction::Up, false) => format!("Uploading {name}"),
-            (Direction::Down, false) => format!("Downloading {name}"),
-            (Direction::Moved, false) => format!("Moving {name}"),
-            (Direction::DeletedRemote, _) => format!("{name} (deleted on server)"),
-            (Direction::DeletedLocal, _) => format!("{name} (deleted here)"),
-            (_, true) => name.to_string(),
+            (Direction::Up, false) => "Uploading",
+            (Direction::Up, true) => "Uploaded",
+            (Direction::Down, false) => "Downloading",
+            (Direction::Down, true) => "Downloaded",
+            (Direction::DeletedRemote, _) => "Deleted",
+            (Direction::DeletedLocal, _) => "Removed",
+            (Direction::Moved, false) => "Moving",
+            (Direction::Moved, true) => "Moved",
         }
     }
 }
@@ -147,17 +232,8 @@ pub fn time_label(at: u64) -> String {
 #[cfg(windows)]
 fn local_offset_secs() -> i64 {
     use windows::Win32::System::SystemInformation::{GetLocalTime, GetSystemTime};
-    // Days since 1970-01-01 for a civil date (Howard Hinnant's algorithm).
-    fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
-        let y = if m <= 2 { y - 1 } else { y };
-        let era = y.div_euclid(400);
-        let yoe = y - era * 400;
-        let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + d - 1;
-        let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-        era * 146_097 + doe - 719_468
-    }
     let secs = |t: windows::Win32::Foundation::SYSTEMTIME| {
-        days_from_civil(t.wYear as i64, t.wMonth as i64, t.wDay as i64) * 86_400
+        crate::logs::days_from_civil(t.wYear as i64, t.wMonth as i64, t.wDay as i64) * 86_400
             + t.wHour as i64 * 3600
             + t.wMinute as i64 * 60
             + t.wSecond as i64
@@ -181,22 +257,12 @@ pub fn file_name(path: &str) -> &str {
     path.rsplit(['/', '\\']).next().unwrap_or(path)
 }
 
-/// Human-readable error label for a failed file activity row.
-pub fn failed_label(path: &str, reason: &str) -> String {
-    let name = file_name(path);
-    if reason.is_empty() {
-        format!("Could not sync {name}")
-    } else {
-        format!("Could not sync {name}: {reason}")
-    }
-}
-
 /// "1,234 files · 2.3 GB" for the synced folder.
 pub fn folder_summary(files: u64, bytes: u64) -> String {
     let digits = files.to_string();
     let mut count = String::new();
     for (i, c) in digits.chars().enumerate() {
-        if i > 0 && (digits.len() - i) % 3 == 0 {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
             count.push(',');
         }
         count.push(c);
@@ -205,58 +271,23 @@ pub fn folder_summary(files: u64, bytes: u64) -> String {
     format!("{count} {noun} · {}", format_bytes(bytes))
 }
 
-pub fn parse_activity(line: &str) -> Option<Activity<'_>> {
-    let file = |dir, done, path| Some(Activity::File { dir, done, path });
-    for (prefix, dir, done) in [
-        ("Uploading ", Direction::Up, false),
-        ("Uploaded ", Direction::Up, true),
-        ("Downloading ", Direction::Down, false),
-        ("Downloaded ", Direction::Down, true),
-        ("Deleted ", Direction::DeletedRemote, true),
-        ("Removed ", Direction::DeletedLocal, true),
-        ("Moving ", Direction::Moved, false),
-        ("Moved ", Direction::Moved, true),
-    ] {
-        if let Some(path) = line.strip_prefix(prefix) {
-            return file(dir, done, path);
-        }
-    }
-    for (prefix, dir) in [
-        ("Waiting to upload ", Direction::Up),
-        ("Waiting to download ", Direction::Down),
-    ] {
-        if let Some(path) = line.strip_prefix(prefix) {
-            return Some(Activity::Waiting { dir, path });
-        }
-    }
-    if let Some(detail) = line.strip_prefix("Could not sync ") {
-        let (path, reason) = detail.split_once(": ").unwrap_or((detail, ""));
-        return Some(Activity::Failed { path, reason });
-    }
-    line.strip_prefix("! ").map(Activity::Info)
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AppSnapshot {
     pub connection: ConnectionState,
-    pub pairing: PairingState,
+    /// A pairing request is running.
+    pub pairing: bool,
     pub work: WorkState,
     pub watch_folder: Option<PathBuf>,
-    pub pair_api_base: String,
-    pub folder_label: String,
-    pub folder_state: String,
-    pub start_at_login: bool,
-    pub auto_update: bool,
+    pub folder_missing: bool,
     pub hub_connected: bool,
     pub local_files: u64,
-    pub global_files: u64,
     pub need_files: u64,
     pub need_bytes: u64,
     pub transfer: Transfer,
     /// Percent of each file moving now, by relative path.
     pub file_pct: HashMap<String, u8>,
     /// Activity lines, oldest first, each with the Unix time it arrived.
-    pub activity: VecDeque<(u64, String)>,
+    pub activity: VecDeque<(u64, Activity)>,
     pub last_event_id: u64,
     /// Incremented whenever activity is cleared (Disconnect, folder change, or Clear Activity).
     pub activity_epoch: u64,
@@ -372,17 +403,12 @@ impl Default for AppSnapshot {
     fn default() -> Self {
         Self {
             connection: ConnectionState::Disconnected,
-            pairing: PairingState::Idle,
+            pairing: false,
             work: WorkState::Idle,
             watch_folder: None,
-            pair_api_base: "https://box.rui.cam".to_string(),
-            folder_label: String::new(),
-            folder_state: String::new(),
-            start_at_login: true,
-            auto_update: true,
+            folder_missing: false,
             hub_connected: false,
             local_files: 0,
-            global_files: 0,
             need_files: 0,
             need_bytes: 0,
             transfer: Transfer::default(),
@@ -400,19 +426,9 @@ impl Default for AppSnapshot {
 #[derive(Debug, Clone)]
 pub enum AppCommand {
     SetWatchFolder(PathBuf),
-    SetPairApiBase(String),
-    Connect,
-    PairStarted {
-        code: String,
-        approve_url: String,
-        api_base: String,
-    },
-    PairApproved,
-    PairFailed {
-        message: String,
-        retryable: bool,
-    },
-    CancelPairing,
+    PairingStarted,
+    /// Pairing was cancelled or failed.
+    PairingEnded,
     EngineStarting,
     /// User paused sync: stop work without faking a completed sync or connection.
     Paused,
@@ -421,39 +437,25 @@ pub enum AppCommand {
     /// Barrier: replies once all prior commands have been reduced and persisted.
     #[cfg_attr(windows, allow(dead_code))] // macOS shell synchronous refresh
     Flush(Sender<()>),
-    EngineStatus {
-        connected: bool,
-        folder_state: String,
-        local_files: u64,
-        need_files: u64,
-        need_bytes: u64,
-        transfer: Transfer,
-    },
-    Activity(String),
+    EngineStatus(EngineStatus),
+    Activity(Activity),
     /// Percent of each file moving now.
     FileProgress(HashMap<String, u8>),
     /// Files and bytes in the synced folder.
     FolderSize { files: u64, bytes: u64 },
     /// Whether the server says this is a backup folder.
     UploadOnly(bool),
-    EngineFailed(String),
+    /// The pairing does not work any more, or the engine could not start.
+    EngineFailed,
     Disconnected,
     #[cfg_attr(not(windows), allow(dead_code))] // Windows shell only
-    Shutdown,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum AppEvent {
-    SnapshotChanged(Box<AppSnapshot>),
-    ConnectRequested { api_base: String },
-    PairCancellationRequested,
     Shutdown,
 }
 
 #[derive(Clone)]
 pub struct AppHandle {
     pub commands: Sender<AppCommand>,
-    pub snapshot: Arc<RwLock<AppSnapshot>>,
+    snapshot: Arc<RwLock<Arc<AppSnapshot>>>,
 }
 
 impl AppHandle {
@@ -461,7 +463,7 @@ impl AppHandle {
         self.commands.send(command)
     }
 
-    pub fn snapshot(&self) -> AppSnapshot {
+    pub fn snapshot(&self) -> Arc<AppSnapshot> {
         self.snapshot
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -481,14 +483,15 @@ impl AppHandle {
 pub struct AppController;
 
 impl AppController {
-    pub fn start(mut initial: AppSnapshot) -> (AppHandle, Receiver<AppEvent>) {
+    /// The receiver gets a new snapshot after every command.
+    pub fn start(mut initial: AppSnapshot) -> (AppHandle, Receiver<Arc<AppSnapshot>>) {
         // The list starts with the last 24 hours, kept on disk.
         let history = crate::activity_log::trim();
         let skip = history.len().saturating_sub(MAX_RECENT_ACTIVITY);
         initial.activity = history.into_iter().skip(skip).collect();
         let (command_tx, command_rx) = mpsc::channel();
         let (event_tx, event_rx) = mpsc::channel();
-        let shared = Arc::new(RwLock::new(initial.clone()));
+        let shared = Arc::new(RwLock::new(Arc::new(initial.clone())));
         let handle = AppHandle {
             commands: command_tx,
             snapshot: shared.clone(),
@@ -503,9 +506,9 @@ impl AppController {
 
 fn run_controller(
     mut state: AppSnapshot,
-    shared: Arc<RwLock<AppSnapshot>>,
+    shared: Arc<RwLock<Arc<AppSnapshot>>>,
     commands: Receiver<AppCommand>,
-    events: Sender<AppEvent>,
+    events: Sender<Arc<AppSnapshot>>,
 ) {
     while let Ok(command) = commands.recv() {
         if let AppCommand::Flush(tx) = command {
@@ -515,23 +518,23 @@ fn run_controller(
         let shutdown = matches!(command, AppCommand::Shutdown);
         let before = state.last_event_id;
         let before_epoch = state.activity_epoch;
-        reduce(&mut state, command, &events);
+        reduce(&mut state, command);
         if state.activity_epoch != before_epoch {
             crate::activity_log::clear();
         }
         if state.last_event_id != before {
             if let Some((at, line)) = state.activity.back() {
-                if crate::activity_log::is_finished(line) {
+                if line.is_finished() {
                     crate::activity_log::append(*at, line);
                 }
             }
         }
+        let snapshot = Arc::new(state.clone());
         *shared
             .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = state.clone();
-        let _ = events.send(AppEvent::SnapshotChanged(Box::new(state.clone())));
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Arc::clone(&snapshot);
+        let _ = events.send(snapshot);
         if shutdown {
-            let _ = events.send(AppEvent::Shutdown);
             break;
         }
     }
@@ -542,7 +545,7 @@ fn clear_activity(state: &mut AppSnapshot) {
     state.activity_epoch = state.activity_epoch.wrapping_add(1);
 }
 
-fn reduce(state: &mut AppSnapshot, command: AppCommand, events: &Sender<AppEvent>) {
+fn reduce(state: &mut AppSnapshot, command: AppCommand) {
     match command {
         AppCommand::SetWatchFolder(path) => {
             let changed = state.watch_folder.as_ref().is_some_and(|prev| prev != &path);
@@ -550,43 +553,19 @@ fn reduce(state: &mut AppSnapshot, command: AppCommand, events: &Sender<AppEvent
             if changed {
                 clear_activity(state);
                 state.local_files = 0;
-                state.global_files = 0;
                 state.folder_bytes = 0;
                 state.synced_at = 0;
             }
         }
-        AppCommand::SetPairApiBase(api_base) => state.pair_api_base = api_base,
-        AppCommand::Connect => {
+        AppCommand::PairingStarted => {
             state.connection = ConnectionState::Connecting;
-            state.pairing = PairingState::Starting;
-            let _ = events.send(AppEvent::ConnectRequested {
-                api_base: state.pair_api_base.clone(),
-            });
+            state.pairing = true;
         }
-        AppCommand::PairStarted {
-            code,
-            approve_url,
-            api_base,
-        } => {
-            state.pairing = PairingState::AwaitingApproval {
-                code,
-                approve_url,
-                api_base,
-            };
-        }
-        AppCommand::PairApproved => state.pairing = PairingState::Applying,
-        AppCommand::PairFailed { message, retryable } => {
-            if !matches!(state.connection, ConnectionState::Connected) {
-                state.connection = ConnectionState::Disconnected;
-            }
-            state.pairing = PairingState::Failed { message, retryable };
-        }
-        AppCommand::CancelPairing => {
-            state.pairing = PairingState::Idle;
+        AppCommand::PairingEnded => {
+            state.pairing = false;
             if !state.hub_connected {
                 state.connection = ConnectionState::Disconnected;
             }
-            let _ = events.send(AppEvent::PairCancellationRequested);
         }
         AppCommand::EngineStarting => {
             state.connection = ConnectionState::Connecting;
@@ -602,35 +581,26 @@ fn reduce(state: &mut AppSnapshot, command: AppCommand, events: &Sender<AppEvent
         AppCommand::ClearActivity => {
             clear_activity(state);
         }
-        AppCommand::EngineStatus {
-            connected,
-            folder_state,
-            local_files,
-            need_files,
-            need_bytes,
-            transfer,
-        } => {
-            let was = state.work.clone();
-            state.hub_connected = connected;
-            state.connection = if connected {
+        AppCommand::EngineStatus(status) => {
+            let was = state.work;
+            state.folder_missing = status.state == EngineState::MissingFolder;
+            state.hub_connected =
+                !matches!(status.state, EngineState::Offline | EngineState::MissingFolder);
+            state.connection = if state.hub_connected {
                 ConnectionState::Connected
             } else {
                 ConnectionState::Disconnected
             };
-            if folder_state != "syncing" {
+            if status.state != EngineState::Syncing {
                 state.file_pct.clear();
             }
-            state.folder_state = folder_state;
-            state.local_files = local_files;
-            state.global_files = local_files;
-            state.need_files = need_files;
-            state.need_bytes = need_bytes;
-            state.transfer = transfer;
-            state.pairing = PairingState::Idle;
-            state.work = match state.folder_state.as_str() {
-                "scanning" => WorkState::Scanning,
-                "syncing" => WorkState::Syncing,
-                _ if state.need_files > 0 || state.need_bytes > 0 => WorkState::Syncing,
+            state.need_files = status.need_files;
+            state.need_bytes = status.need_bytes;
+            state.transfer = status.transfer;
+            state.pairing = false;
+            state.work = match status.state {
+                EngineState::Scanning => WorkState::Scanning,
+                EngineState::Syncing => WorkState::Syncing,
                 _ => WorkState::Idle,
             };
             mark_synced(state, was);
@@ -650,20 +620,18 @@ fn reduce(state: &mut AppSnapshot, command: AppCommand, events: &Sender<AppEvent
             state.local_files = files;
             state.folder_bytes = bytes;
         }
-        AppCommand::EngineFailed(reason) => {
+        AppCommand::EngineFailed => {
             state.hub_connected = false;
-            state.connection = ConnectionState::ReconnectRequired { reason };
+            state.connection = ConnectionState::ReconnectRequired;
             state.work = WorkState::PausedForReconnect;
         }
         AppCommand::Disconnected => {
             state.hub_connected = false;
             state.connection = ConnectionState::Disconnected;
-            state.pairing = PairingState::Idle;
+            state.pairing = false;
             state.work = WorkState::Idle;
-            state.folder_label.clear();
-            state.folder_state.clear();
+            state.folder_missing = false;
             state.local_files = 0;
-            state.global_files = 0;
             state.need_files = 0;
             state.need_bytes = 0;
             state.transfer = Transfer::default();
@@ -696,10 +664,8 @@ mod tests {
         let mut state = AppSnapshot::default();
         reduce(
             &mut state,
-            AppCommand::EngineStatus {
-                connected: true,
-                folder_state: "syncing".into(),
-                local_files: 5,
+            AppCommand::EngineStatus(EngineStatus {
+                state: EngineState::Syncing,
                 need_files: 3,
                 need_bytes: 4096,
                 transfer: Transfer {
@@ -708,13 +674,21 @@ mod tests {
                     rate_bps: 1000,
                     ..Transfer::default()
                 },
-            },
-            &mpsc::channel().0,
+            }),
         );
         assert_eq!(state.connection, ConnectionState::Connected);
         assert_eq!(state.work, WorkState::Syncing);
         assert_eq!(state.need_files, 3);
         assert_eq!(state.need_bytes, 4096);
+
+        let status = |state| AppCommand::EngineStatus(EngineStatus { state, ..Default::default() });
+        reduce(&mut state, status(EngineState::MissingFolder));
+        assert_eq!(state.connection, ConnectionState::Disconnected);
+        assert!(state.folder_missing);
+        reduce(&mut state, status(EngineState::Idle));
+        assert_eq!(state.connection, ConnectionState::Connected);
+        assert_eq!(state.work, WorkState::Idle);
+        assert!(!state.folder_missing);
     }
 
     #[test]
@@ -737,16 +711,29 @@ mod tests {
         assert_eq!(format_eta(7500), "2 h 5 min left");
     }
 
+    /// `activity.log` from older versions must stay readable.
     #[test]
-    fn activity_lines_parse() {
-        assert_eq!(
-            parse_activity("Waiting to upload models/a.glb"),
-            Some(Activity::Waiting { dir: Direction::Up, path: "models/a.glb" })
-        );
-        assert_eq!(
-            parse_activity("Could not sync models/a.glb: stat failed"),
-            Some(Activity::Failed { path: "models/a.glb", reason: "stat failed" })
-        );
+    fn activity_lines_read_back_as_written() {
+        for (line, label, finished) in [
+            ("Uploading a/b c.txt", "Uploading b c.txt", false),
+            ("Uploaded a/b c.txt", "b c.txt", true),
+            ("Downloading a.txt", "Downloading a.txt", false),
+            ("Downloaded a.txt", "a.txt", true),
+            ("Deleted a.txt", "a.txt (deleted on server)", true),
+            ("Removed a.txt", "a.txt (deleted here)", true),
+            ("Moving a.txt", "Moving a.txt", false),
+            ("Moved 12 files", "12 files", true),
+            ("Waiting to upload m/a.glb", "a.glb changed, will retry", false),
+            ("Waiting to download m/a.glb", "a.glb changed, will retry", false),
+            ("Could not sync m/a.glb: stat: x", "Could not sync a.glb: stat: x", true),
+            ("! Backup folder selected.", "Backup folder selected.", true),
+        ] {
+            let activity = Activity::parse(line).expect(line);
+            assert_eq!(activity.to_string(), line);
+            assert_eq!(activity.label(), label);
+            assert_eq!(activity.is_finished(), finished, "{line}");
+        }
+        assert_eq!(Activity::parse("Something else"), None);
     }
 
     #[test]
@@ -755,23 +742,20 @@ mod tests {
         assert_eq!(folder_summary(1234567, 0), "1,234,567 files · 0 B");
     }
 
-    #[test]
-    fn finished_lines_are_kept() {
-        assert!(crate::activity_log::is_finished("Uploaded a.txt"));
-        assert!(crate::activity_log::is_finished("Could not sync a.txt: x"));
-        assert!(!crate::activity_log::is_finished("Uploading a.txt"));
-        assert!(!crate::activity_log::is_finished("Waiting to upload a.txt"));
+    fn uploaded(path: &str) -> AppCommand {
+        AppCommand::Activity(Activity::File {
+            dir: Direction::Up,
+            done: true,
+            path: path.into(),
+        })
     }
 
     #[test]
-    fn activity_lines_are_retained() {
+    fn a_repeated_activity_line_shows_once() {
         let mut state = AppSnapshot::default();
-        reduce(
-            &mut state,
-            AppCommand::Activity("Uploaded Invoices/one.pdf".into()),
-            &mpsc::channel().0,
-        );
-        assert_eq!(state.activity.back().unwrap().1, "Uploaded Invoices/one.pdf");
+        reduce(&mut state, uploaded("Invoices/one.pdf"));
+        reduce(&mut state, uploaded("Invoices/one.pdf"));
+        assert_eq!(state.activity.len(), 1);
         assert_eq!(state.last_event_id, 1);
     }
 
@@ -781,10 +765,7 @@ mod tests {
             connection: ConnectionState::Connected,
             work: WorkState::Syncing,
             hub_connected: true,
-            folder_label: "shop-1".into(),
-            folder_state: "syncing".into(),
             local_files: 12,
-            global_files: 12,
             need_files: 3,
             need_bytes: 1024,
             synced_at: 12345,
@@ -792,11 +773,10 @@ mod tests {
             upload_only: true,
             ..AppSnapshot::default()
         };
-        reduce(&mut state, AppCommand::Disconnected, &mpsc::channel().0);
+        reduce(&mut state, AppCommand::Disconnected);
         assert_eq!(state.connection, ConnectionState::Disconnected);
         assert_eq!(state.work, WorkState::Idle);
         assert!(!state.hub_connected);
-        assert!(state.folder_label.is_empty());
         assert_eq!(state.need_files, 0);
         assert_eq!(state.synced_at, 0);
         assert_eq!(state.folder_bytes, 0);
@@ -816,7 +796,7 @@ mod tests {
             synced_at: 0,
             ..AppSnapshot::default()
         };
-        reduce(&mut state, AppCommand::Paused, &mpsc::channel().0);
+        reduce(&mut state, AppCommand::Paused);
         assert_eq!(state.work, WorkState::Idle);
         assert_eq!(state.connection, ConnectionState::Disconnected);
         assert!(!state.hub_connected);
@@ -834,22 +814,21 @@ mod tests {
             synced_at: 99,
             ..AppSnapshot::default()
         };
-        let tx = mpsc::channel().0;
-        reduce(&mut state, AppCommand::Activity("Uploaded foo.txt".into()), &tx);
+        reduce(&mut state, uploaded("foo.txt"));
         assert_eq!(state.activity.len(), 1);
         assert_eq!(state.activity_epoch, 0);
 
-        reduce(&mut state, AppCommand::ClearActivity, &tx);
+        reduce(&mut state, AppCommand::ClearActivity);
         assert!(state.activity.is_empty());
         assert_eq!(state.activity_epoch, 1);
 
-        reduce(&mut state, AppCommand::Activity("Uploaded bar.txt".into()), &tx);
-        reduce(&mut state, AppCommand::SetWatchFolder(PathBuf::from("/tmp/a")), &tx);
+        reduce(&mut state, uploaded("bar.txt"));
+        reduce(&mut state, AppCommand::SetWatchFolder(PathBuf::from("/tmp/a")));
         // Same path does not clear
         assert_eq!(state.activity.len(), 1);
         assert_eq!(state.activity_epoch, 1);
 
-        reduce(&mut state, AppCommand::SetWatchFolder(PathBuf::from("/tmp/b")), &tx);
+        reduce(&mut state, AppCommand::SetWatchFolder(PathBuf::from("/tmp/b")));
         assert!(state.activity.is_empty());
         assert_eq!(state.activity_epoch, 2);
         assert_eq!(state.local_files, 0);

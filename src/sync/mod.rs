@@ -16,19 +16,19 @@ mod state;
 mod store;
 mod watch;
 
-use crate::app::{AppCommand, Transfer};
+use crate::app::{Activity, AppCommand, Direction, EngineState, EngineStatus, Transfer};
 use crate::config::{self, Config};
 use crate::logs;
 use badges::Badges;
 use client::{ApiError, Method, MoveRequest, RemoteFile, SyncApiClient};
 use state::{state_path, SyncState, Synced};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 use store::{hash_file, FileStore, MAX_FILE_BYTES};
@@ -64,8 +64,13 @@ fn is_ignored_path(rel: &str) -> bool {
     rel.split('/').any(is_ignored)
 }
 
-/// How often the engine lists the bucket when idle.
-const REMOTE_POLL: Duration = Duration::from_secs(4);
+/// Quiet wait between two listings. A sync folder looks often, for changes
+/// from other devices; a backup folder has nothing to receive.
+const SYNC_POLL: Duration = Duration::from_secs(4);
+const BACKUP_POLL: Duration = Duration::from_secs(60);
+const MAX_POLL: Duration = Duration::from_secs(120);
+/// How often folders that can't be read are tried again.
+const UNREADABLE_RESCAN: Duration = Duration::from_secs(300);
 const ERROR_BACKOFF: Duration = Duration::from_secs(5);
 /// Let writes settle after a file-system event before scanning.
 const FS_SETTLE: Duration = Duration::from_millis(500);
@@ -73,12 +78,10 @@ const TRANSFER_WORKERS: usize = 8;
 /// Files below `BIG_FILE_BYTES` (photos, documents) run 32 at a time:
 /// they spend most of their time waiting on the server, not on bandwidth.
 const SMALL_WORKERS: usize = 32;
-/// Big files (videos, models, archives) download 8 at a time; each one
-/// already downloads in parallel parts.
-const BIG_WORKERS: usize = 8;
-/// Big uploads share one uplink: 2 at a time, so each file finishes sooner
-/// and an interruption loses at most two.
-const BIG_UPLOAD_WORKERS: usize = 2;
+/// Big files (videos, models, archives) run 2 at a time: they share one
+/// line and each already moves in parallel parts, so each file finishes
+/// sooner and an interruption loses at most two.
+const BIG_WORKERS: usize = 2;
 const BIG_FILE_BYTES: u64 = store::RANGED_MIN_BYTES;
 const HASH_WORKERS: usize = 4;
 /// Files per signing request (server cap is 500).
@@ -102,6 +105,11 @@ const PROGRESS_TICK: Duration = Duration::from_secs(1);
 const RATE_WINDOW: Duration = Duration::from_secs(5);
 /// Activity lists each file up to this count, then one summary line.
 const MAX_ACTIVITY_LINES: usize = 10;
+
+/// Lock, also when another thread panicked while it held the lock.
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
 
 pub struct SyncEngine {
     stop: Arc<AtomicBool>,
@@ -168,7 +176,7 @@ impl Drop for SyncEngine {
 /// Sends engine status to the shared app controller (both UIs render it).
 struct Reporter {
     tx: Sender<AppCommand>,
-    last: Option<(bool, &'static str, u64, u64, u64, Transfer)>,
+    last: Option<EngineStatus>,
     last_size: Option<(u64, u64)>,
     last_upload_only: Option<bool>,
     badges: Arc<Badges>,
@@ -187,55 +195,36 @@ impl Reporter {
 
     /// True when the window last showed "All synced".
     fn shows_idle(&self) -> bool {
-        matches!(self.last, Some((true, "idle", ..)))
+        self.last.is_some_and(|s| s.state == EngineState::Idle)
     }
 
-    fn status(
-        &mut self,
-        connected: bool,
-        folder_state: &'static str,
-        local: usize,
-        need_files: u64,
-        need_bytes: u64,
-        transfer: Transfer,
-    ) {
-        let next = (
-            connected,
-            folder_state,
-            local as u64,
-            need_files,
-            need_bytes,
-            transfer,
-        );
-        if self.last == Some(next) {
-            return;
+    fn status(&mut self, next: EngineStatus) {
+        if self.last.replace(next) != Some(next) {
+            let _ = self.tx.send(AppCommand::EngineStatus(next));
         }
-        self.last = Some(next);
-        let _ = self.tx.send(AppCommand::EngineStatus {
-            connected,
-            folder_state: folder_state.into(),
-            local_files: local as u64,
-            need_files,
-            need_bytes,
-            transfer,
-        });
+    }
+
+    /// A state with nothing to move.
+    fn state(&mut self, state: EngineState) {
+        self.status(EngineStatus { state, ..Default::default() });
     }
 
     /// One activity line. Safe to call from transfer workers.
-    fn line(&self, text: String) {
-        let _ = self.tx.send(AppCommand::Activity(text));
+    fn line(&self, activity: Activity) {
+        let _ = self.tx.send(AppCommand::Activity(activity));
     }
 
-    fn activity(&self, verb: &str, paths: &[String]) {
+    fn file(&self, dir: Direction, done: bool, path: &str) {
+        self.line(Activity::File { dir, done, path: path.into() });
+    }
+
+    /// Finished paths: one line each, or one summary line when there are many.
+    fn finished(&self, dir: Direction, paths: &[String]) {
         if paths.len() > MAX_ACTIVITY_LINES {
-            let _ = self.tx.send(AppCommand::Activity(format!(
-                "{verb} {} files",
-                paths.len()
-            )));
-            return;
+            return self.file(dir, true, &format!("{} files", paths.len()));
         }
         for path in paths {
-            let _ = self.tx.send(AppCommand::Activity(format!("{verb} {path}")));
+            self.file(dir, true, path);
         }
     }
 
@@ -259,9 +248,10 @@ impl Reporter {
         }
     }
 
-    fn failed(&mut self, reason: &str) {
+    /// The pairing does not work any more.
+    fn failed(&mut self) {
         self.last = None;
-        let _ = self.tx.send(AppCommand::EngineFailed(reason.into()));
+        let _ = self.tx.send(AppCommand::EngineFailed);
     }
 }
 
@@ -281,9 +271,27 @@ struct Ctx<'a> {
     move_failed: Mutex<HashSet<String>>,
     /// The folder's mode from the last listing.
     backup: AtomicBool,
+    /// Folders and names the last scan could not read, and why. Nothing
+    /// under them is touched on either side.
+    unreadable: Mutex<BTreeMap<String, String>>,
 }
 
-impl Ctx<'_> {
+impl<'a> Ctx<'a> {
+    fn new(root: PathBuf, api: SyncApiClient, store: FileStore, stop: &'a AtomicBool) -> Self {
+        Self {
+            root,
+            api,
+            store,
+            oversize_logged: Mutex::default(),
+            stop,
+            files_done: AtomicU64::new(0),
+            up_skipped: AtomicU64::new(0),
+            move_failed: Mutex::default(),
+            backup: AtomicBool::new(false),
+            unreadable: Mutex::default(),
+        }
+    }
+
     fn stopping(&self) -> bool {
         self.stop.load(Ordering::Acquire)
     }
@@ -295,6 +303,15 @@ struct Outcome {
     changed: bool,
     /// Some work failed; try again on the next loop.
     retry: bool,
+    /// How long the bucket listing took.
+    listing: Duration,
+}
+
+/// The wait before the next listing. A slow listing (a big folder) is asked
+/// for less often, so listing takes at most about a tenth of the time.
+fn poll_wait(backup: bool, listing: Duration) -> Duration {
+    let base = if backup { BACKUP_POLL } else { SYNC_POLL };
+    base.max(listing * 10).min(MAX_POLL)
 }
 
 fn run_loop(cfg: Config, stop: Arc<AtomicBool>, mut reporter: Reporter) {
@@ -302,23 +319,18 @@ fn run_loop(cfg: Config, stop: Arc<AtomicBool>, mut reporter: Reporter) {
         Ok(v) => v,
         Err(err) => {
             logs::append(&format!("sync: device token decrypt failed: {err}"));
-            reporter.failed("Stored credentials could not be read. Pair this computer again.");
+            reporter.failed();
             return;
         }
     };
 
     let state_path = state_path(&cfg.device_uuid);
-    let ctx = Ctx {
-        root: PathBuf::from(cfg.watch_folder.trim()),
-        api: SyncApiClient::new(&cfg.pair_api_base, &device_token),
-        store: FileStore::new().with_stop(Arc::clone(&stop)),
-        oversize_logged: Mutex::new(HashSet::new()),
-        stop: &stop,
-        files_done: AtomicU64::new(0),
-        up_skipped: AtomicU64::new(0),
-        move_failed: Mutex::new(HashSet::new()),
-        backup: AtomicBool::new(false),
-    };
+    let ctx = Ctx::new(
+        PathBuf::from(cfg.watch_folder.trim()),
+        SyncApiClient::new(&cfg.pair_api_base, &device_token),
+        FileStore::new().with_stop(Arc::clone(&stop)),
+        &stop,
+    );
 
     // No download runs yet: temp files here are left from a killed app.
     remove_stale_temps(&ctx.root);
@@ -327,6 +339,7 @@ fn run_loop(cfg: Config, stop: Arc<AtomicBool>, mut reporter: Reporter) {
     let dirty = Arc::new(AtomicBool::new(true));
     let _watcher = FolderWatcher::start(&ctx.root, Arc::clone(&dirty));
     reporter.folder_size(&state);
+    let mut last_scan = Instant::now();
 
     while !ctx.stopping() {
         if dirty.load(Ordering::Acquire) {
@@ -334,8 +347,12 @@ fn run_loop(cfg: Config, stop: Arc<AtomicBool>, mut reporter: Reporter) {
         }
         // A file-system event forces a local scan; a quiet poll scans only
         // when the bucket listing differs from the last sync.
-        let scan = dirty.swap(false, Ordering::AcqRel);
-        match sync_round(&ctx, &mut state, scan, &mut reporter) {
+        let scan = dirty.swap(false, Ordering::AcqRel)
+            || (last_scan.elapsed() >= UNREADABLE_RESCAN && !lock(&ctx.unreadable).is_empty());
+        if scan {
+            last_scan = Instant::now();
+        }
+        let outcome = match sync_round(&ctx, &mut state, scan, &mut reporter) {
             Ok(outcome) => {
                 if outcome.changed {
                     if let Err(err) = state.save(&state_path) {
@@ -343,40 +360,36 @@ fn run_loop(cfg: Config, stop: Arc<AtomicBool>, mut reporter: Reporter) {
                     }
                 }
                 reporter.folder_size(&state);
-                reporter.status(true, "idle", state.on_disk().0 as usize, 0, 0, Transfer::default());
-                if outcome.retry {
-                    dirty.store(true, Ordering::Release);
-                }
+                reporter.state(EngineState::Idle);
+                outcome
             }
             Err(ApiError::Auth(err)) => {
                 logs::append(&format!("sync: auth error: {err}"));
                 let _ = state.save(&state_path);
                 badges::clear();
-                reporter.failed("This computer was disconnected. Pair it again.");
+                reporter.failed();
                 return;
             }
             Err(err) => {
                 logs::append(&format!("sync: round failed: {err}"));
-                let folder_state = if !ctx.root.is_dir() {
-                    "missing_folder"
+                reporter.state(if fs::read_dir(&ctx.root).is_err() {
+                    EngineState::MissingFolder
                 } else {
-                    "offline"
-                };
-                reporter.status(
-                    false,
-                    folder_state,
-                    state.on_disk().0 as usize,
-                    0,
-                    0,
-                    Transfer::default(),
-                );
+                    EngineState::Offline
+                });
                 dirty.store(true, Ordering::Release);
                 sleep_interruptible(&stop, None, ERROR_BACKOFF);
                 continue;
             }
+        };
+        // Wake at once on FS events; otherwise list the bucket again. Work
+        // that failed is tried again after a short wait, never in a tight loop.
+        let backup = ctx.backup.load(Ordering::Acquire);
+        let wait = poll_wait(backup && !outcome.retry, outcome.listing);
+        sleep_interruptible(&stop, Some(&dirty), wait);
+        if outcome.retry {
+            dirty.store(true, Ordering::Release);
         }
-        // Wake at once on FS events; otherwise list the bucket again.
-        sleep_interruptible(&stop, Some(&dirty), REMOTE_POLL);
     }
     let _ = state.save(&state_path);
 }
@@ -386,6 +399,26 @@ fn run_loop(cfg: Config, stop: Arc<AtomicBool>, mut reporter: Reporter) {
 struct Local {
     size: u64,
     mtime_ns: u64,
+}
+
+impl Local {
+    fn read(path: &Path) -> Result<Self, String> {
+        let meta = fs::metadata(path).map_err(|e| format!("stat {}: {e}", path.display()))?;
+        let modified = meta.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok());
+        Ok(Self {
+            size: meta.len(),
+            mtime_ns: modified.map_or(0, |d| d.as_nanos() as u64),
+        })
+    }
+
+    /// The state entry once the bucket holds these bytes.
+    fn synced(self, etag: impl Into<String>) -> Synced {
+        Synced {
+            etag: etag.into(),
+            size: self.size,
+            mtime_ns: self.mtime_ns,
+        }
+    }
 }
 
 /// What to do with one path.
@@ -467,13 +500,26 @@ fn backup_only(decision: Decision) -> Decision {
 
 /// True when the listing differs from the state: a quiet round then has
 /// something to do even without a local change.
-fn remote_differs(remote: &HashMap<String, RemoteFile>, state: &SyncState) -> bool {
-    remote.len() != state.files.len()
-        || remote
-            .iter()
-            .any(|(path, file)| state.files.get(path).map(|t| &t.etag) != Some(&file.etag))
+fn remote_differs(
+    remote: &HashMap<String, RemoteFile>,
+    state: &SyncState,
+    unreadable: &BTreeMap<String, String>,
+) -> bool {
+    remote.keys().filter(|path| !under(path, unreadable)).count()
+        != state.files.keys().filter(|path| !under(path, unreadable)).count()
+        || remote.iter().any(|(path, file)| {
+            state.files.get(path).map(|t| &t.etag) != Some(&file.etag) && !under(path, unreadable)
+        })
 }
 
+/// True when the path, or a folder above it, could not be read.
+fn under(rel: &str, unreadable: &BTreeMap<String, String>) -> bool {
+    !unreadable.is_empty()
+        && (unreadable.contains_key(rel)
+            || rel.match_indices('/').any(|(i, _)| unreadable.contains_key(&rel[..i])))
+}
+
+#[derive(Clone)]
 struct Upload {
     rel: String,
     abs: PathBuf,
@@ -534,7 +580,9 @@ fn sync_round(
     let before = state.files.len();
     state.files.retain(|rel, _| !ignore.matches(rel));
     out.changed |= state.files.len() != before;
+    let asked = Instant::now();
     let listing = ctx.api.list_files()?;
+    out.listing = asked.elapsed();
     reporter.upload_only(listing.backup);
     if ctx.backup.swap(listing.backup, Ordering::AcqRel) != listing.backup {
         logs::append(if listing.backup {
@@ -549,7 +597,7 @@ fn sync_round(
         .filter(|f| !f.path.ends_with('/') && !is_ignored_path(&f.path) && !ignore.matches(&f.path))
         .map(|f| (f.path.clone(), f))
         .collect();
-    if !scan && !remote_differs(&remote, state) {
+    if !scan && !remote_differs(&remote, state, &lock(&ctx.unreadable)) {
         return Ok(out);
     }
     // The listing worked: the server is reachable. Say so now, not after
@@ -557,35 +605,31 @@ fn sync_round(
     // When the window already shows "All synced", keep it: a re-scan after
     // a bucket change or our own download finds nothing most times. The
     // hashing and the transfers below show their own progress.
-    let local = state.on_disk().0 as usize;
     if !reporter.shows_idle() {
-        reporter.status(true, "scanning", local, 0, 0, Transfer::default());
+        reporter.state(EngineState::Scanning);
     }
 
     let checked = badges::now_ms();
-    let mut files = scan_files(&ctx.root).map_err(ApiError::Other)?;
+    let Scan { mut files, mut unreadable, vanished } =
+        scan_files(&ctx.root).map_err(ApiError::Other)?;
+    out.retry |= vanished;
     let mut skipped = HashSet::new();
     files.retain(|rel, _| {
         let ignored = ignore.matched(rel);
         skipped.extend(ignored.map(str::to_string));
         ignored.is_none()
     });
-    let mut plan = make_plan(
-        ctx,
-        state,
-        &files,
-        &remote,
-        &mut out,
-        &reporter.tx,
-        local as u64,
-    );
-    skipped.extend(
-        ctx.oversize_logged
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .iter()
-            .cloned(),
-    );
+    unreadable.retain(|rel, _| !ignore.matches(rel));
+    skipped.extend(unreadable.keys().cloned());
+    let known = std::mem::replace(&mut *lock(&ctx.unreadable), unreadable.clone());
+    for (path, reason) in unreadable {
+        if !reason.is_empty() && !known.contains_key(&path) {
+            logs::append(&format!("sync: skip {path}: {reason}"));
+            reporter.line(Activity::Failed { path, reason });
+        }
+    }
+    let mut plan = make_plan(ctx, state, &files, &remote, &mut out, &reporter.tx);
+    skipped.extend(lock(&ctx.oversize_logged).iter().cloned());
     let pending = files
         .keys()
         .filter(|rel| !state.files.contains_key(*rel) && !skipped.contains(*rel))
@@ -629,7 +673,12 @@ fn sync_round(
         down_left: down_total,
         ..Transfer::default()
     };
-    reporter.status(true, "syncing", local, total_files, total_bytes, transfer);
+    reporter.status(EngineStatus {
+        state: EngineState::Syncing,
+        need_files: total_files,
+        need_bytes: total_bytes,
+        transfer,
+    });
 
     ctx.files_done.store(0, Ordering::Relaxed);
     ctx.up_skipped.store(0, Ordering::Relaxed);
@@ -638,7 +687,7 @@ fn sync_round(
     let tx = reporter.tx.clone();
     let badges = Arc::clone(&reporter.badges);
     let result = thread::scope(|scope| {
-        scope.spawn(|| progress_ticker(ctx, &tx, &badges, &finished, local as u64, transfer, base));
+        scope.spawn(|| progress_ticker(ctx, &tx, &badges, &finished, transfer, base));
         let result = run_plan(ctx, state, &mut plan, reporter, &mut out);
         finished.store(true, Ordering::Release);
         result
@@ -654,21 +703,13 @@ fn progress_ticker(
     tx: &Sender<AppCommand>,
     badges: &Badges,
     finished: &AtomicBool,
-    local: u64,
     transfer: Transfer,
     base: (u64, u64),
 ) {
     let mut samples: VecDeque<(Instant, u64)> = VecDeque::new();
     let mut up_samples: VecDeque<(Instant, u64)> = VecDeque::new();
     let mut down_samples: VecDeque<(Instant, u64)> = VecDeque::new();
-    loop {
-        let wait_until = Instant::now() + PROGRESS_TICK;
-        while Instant::now() < wait_until {
-            if finished.load(Ordering::Acquire) || ctx.stopping() {
-                return;
-            }
-            thread::sleep(Duration::from_millis(100));
-        }
+    while tick(ctx, finished) {
         let now = Instant::now();
         let sent = ctx.store.bytes_sent().saturating_sub(base.0);
         let received = ctx.store.bytes_received().saturating_sub(base.1);
@@ -688,10 +729,8 @@ fn progress_ticker(
         let rate_bps = transfer_rate(&samples);
         let done = ctx.files_done.load(Ordering::Relaxed);
         let skipped = ctx.up_skipped.load(Ordering::Relaxed);
-        let _ = tx.send(AppCommand::EngineStatus {
-            connected: true,
-            folder_state: "syncing".into(),
-            local_files: local,
+        let _ = tx.send(AppCommand::EngineStatus(EngineStatus {
+            state: EngineState::Syncing,
             need_files: transfer.total_files.saturating_sub(done),
             need_bytes: transfer.total_bytes.saturating_sub(moved + skipped),
             transfer: Transfer {
@@ -702,8 +741,14 @@ fn progress_ticker(
                 down_bps: transfer_rate(&down_samples),
                 ..transfer
             },
-        });
+        }));
     }
+}
+
+/// Wait one progress tick. False when the work ended or the engine stops.
+fn tick(ctx: &Ctx, ended: &AtomicBool) -> bool {
+    sleep_interruptible(ctx.stop, Some(ended), PROGRESS_TICK);
+    !ended.load(Ordering::Acquire) && !ctx.stopping()
 }
 
 /// Bytes per second between the oldest and newest sample.
@@ -730,11 +775,11 @@ fn run_plan(
     if ctx.stopping() {
         return Ok(());
     }
-    upload_all(ctx, state, &plan.uploads, reporter, out)?;
+    transfer_all(ctx, state, &plan.uploads, reporter, out)?;
     if ctx.stopping() {
         return Ok(());
     }
-    download_all(ctx, state, &plan.downloads, reporter, out)?;
+    transfer_all(ctx, state, &plan.downloads, reporter, out)?;
 
     for group in plan.remote_deletes.chunks(BATCH_FILES) {
         if ctx.stopping() {
@@ -760,7 +805,7 @@ fn run_plan(
         }
         ctx.files_done.fetch_add(1, Ordering::Relaxed);
     }
-    reporter.activity("Removed", &removed);
+    reporter.finished(Direction::DeletedLocal, &removed);
     Ok(())
 }
 
@@ -772,7 +817,6 @@ fn make_plan(
     remote: &HashMap<String, RemoteFile>,
     out: &mut Outcome,
     tx: &Sender<AppCommand>,
-    local_files: u64,
 ) -> Plan {
     let backup = ctx.backup.load(Ordering::Acquire);
     let mut paths: Vec<String> = files
@@ -791,22 +835,22 @@ fn make_plan(
     // Files this device holds unchanged, by bucket ETag: a new bucket file
     // with the same bytes is placed from them instead of downloaded.
     let mut sources: HashMap<String, Vec<(String, Local, bool)>> = HashMap::new();
+    let unreadable = lock(&ctx.unreadable);
     for rel in &paths {
+        // Not seen is not the same as deleted.
+        if under(rel, &unreadable) {
+            continue;
+        }
         let abs = files.get(rel);
-        let local = match abs.map(|abs| file_fingerprint(abs)) {
+        let local = match abs.map(|abs| Local::read(abs)) {
             None => None,
-            Some(Ok((size, _))) if size > MAX_FILE_BYTES => {
-                let first = ctx
-                    .oversize_logged
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .insert(rel.clone());
-                if first {
+            Some(Ok(local)) if local.size > MAX_FILE_BYTES => {
+                if lock(&ctx.oversize_logged).insert(rel.clone()) {
                     logs::append(&format!("sync: skip {rel}: larger than 5 GiB"));
                 }
                 continue;
             }
-            Some(Ok((size, mtime_ns))) => Some(Local { size, mtime_ns }),
+            Some(Ok(local)) => Some(local),
             Some(Err(_)) => {
                 out.retry = true;
                 continue;
@@ -846,11 +890,9 @@ fn make_plan(
             Decision::DeleteLocal => plan.local_deletes.push(rel.clone()),
             Decision::Record => {
                 let r = &remote[rel];
-                let noted = Synced {
-                    etag: r.etag.clone(),
-                    size: local.map_or(r.size, |l| l.size),
-                    mtime_ns: local.map_or(0, |l| l.mtime_ns),
-                };
+                let noted = local
+                    .unwrap_or(Local { size: r.size, mtime_ns: 0 })
+                    .synced(&*r.etag);
                 if state.files.get(rel) != Some(&noted) {
                     state.files.insert(rel.clone(), noted);
                     out.changed = true;
@@ -864,6 +906,7 @@ fn make_plan(
         }
     }
 
+    drop(unreadable);
     pair_local_moves(&mut plan, sources);
     // New local files that may be renamed bucket files: hash them too.
     let candidates = remote_move_candidates(ctx, state, &plan, remote);
@@ -883,12 +926,8 @@ fn make_plan(
     let hashes = thread::scope(|scope| {
         if check_files > 0 {
             scope.spawn(|| loop {
-                let _ = tx.send(AppCommand::EngineStatus {
-                    connected: true,
-                    folder_state: "scanning".into(),
-                    local_files,
-                    need_files: 0,
-                    need_bytes: 0,
+                let _ = tx.send(AppCommand::EngineStatus(EngineStatus {
+                    state: EngineState::Scanning,
                     transfer: Transfer {
                         check_files,
                         check_bytes,
@@ -896,13 +935,10 @@ fn make_plan(
                         checked_bytes: checked_bytes.load(Ordering::Relaxed),
                         ..Transfer::default()
                     },
-                });
-                let wait_until = Instant::now() + PROGRESS_TICK;
-                while Instant::now() < wait_until {
-                    if hashed.load(Ordering::Acquire) || ctx.stopping() {
-                        return;
-                    }
-                    thread::sleep(Duration::from_millis(100));
+                    ..Default::default()
+                }));
+                if !tick(ctx, &hashed) {
+                    return;
                 }
             });
         }
@@ -926,22 +962,14 @@ fn make_plan(
             out.retry = true;
             continue;
         };
-        let local = file_fingerprint(&files[rel]).map(|(size, mtime_ns)| Local { size, mtime_ns });
-        let Ok(local) = local else {
+        let Ok(local) = Local::read(&files[rel]) else {
             out.retry = true;
             continue;
         };
         let remote = &remote[rel];
         if md5.eq_ignore_ascii_case(&remote.etag) {
             // Same bytes on both sides: only remember it.
-            state.files.insert(
-                rel.clone(),
-                Synced {
-                    etag: remote.etag.clone(),
-                    size: local.size,
-                    mtime_ns: local.mtime_ns,
-                },
-            );
+            state.files.insert(rel.clone(), local.synced(&*remote.etag));
             out.changed = true;
             continue;
         }
@@ -1031,7 +1059,7 @@ fn remote_move_candidates(
         .filter(|t| is_md5_etag(&t.etag) && t.size > 0)
         .map(|t| t.size)
         .collect();
-    let failed = ctx.move_failed.lock().unwrap_or_else(|p| p.into_inner());
+    let failed = lock(&ctx.move_failed);
     plan.uploads
         .iter()
         .filter(|u| {
@@ -1113,18 +1141,11 @@ fn move_local_all(
         }
         let to = m.download.rel.clone();
         match move_local(ctx, &m) {
-            Ok(mtime_ns) => {
+            Ok(placed) => {
                 if m.rename {
                     state.files.remove(&m.from);
                 }
-                state.files.insert(
-                    to.clone(),
-                    Synced {
-                        etag: m.download.remote.etag.clone(),
-                        size: m.download.remote.size,
-                        mtime_ns,
-                    },
-                );
+                state.files.insert(to.clone(), placed);
                 reporter.badges.done(&to);
                 moved.push(to);
                 out.changed = true;
@@ -1148,16 +1169,14 @@ fn move_local_all(
             moved.len()
         ));
     }
-    reporter.activity("Moved", &moved);
+    reporter.finished(Direction::Moved, &moved);
 }
 
-/// Rename (or copy) one file on disk. Ok carries the new file's mtime.
-fn move_local(ctx: &Ctx, m: &LocalMove) -> Result<u64, String> {
+/// Rename (or copy) one file on disk.
+fn move_local(ctx: &Ctx, m: &LocalMove) -> Result<Synced, String> {
     let from = safe_join(&ctx.root, &m.from)?;
     let to = safe_join(&ctx.root, &m.download.rel)?;
-    let unchanged = |path: &Path| {
-        file_fingerprint(path).ok() == Some((m.from_local.size, m.from_local.mtime_ns))
-    };
+    let unchanged = |path: &Path| Local::read(path) == Ok(m.from_local);
     if !unchanged(&from) {
         return Err("source changed".into());
     }
@@ -1169,7 +1188,7 @@ fn move_local(ctx: &Ctx, m: &LocalMove) -> Result<u64, String> {
     }
     if m.rename {
         fs::rename(&from, &to).map_err(|e| format!("rename: {e}"))?;
-        return Ok(file_mtime_ns(&to));
+        return Ok(m.download.placed(&to));
     }
     // Copy through a temp file, then check the source did not change.
     let tmp = temp_path_for(&to);
@@ -1182,7 +1201,7 @@ fn move_local(ctx: &Ctx, m: &LocalMove) -> Result<u64, String> {
         let _ = fs::remove_file(&tmp);
         return Err(format!("place: {err}"));
     }
-    Ok(file_mtime_ns(&to))
+    Ok(m.download.placed(&to))
 }
 
 /// Ask the server to rename objects inside the store. A rejected move
@@ -1214,15 +1233,14 @@ fn move_remote_all(
             })
             .collect();
         for m in group {
-            reporter.line(format!("Moving {}", m.upload.rel));
+            reporter.file(Direction::Moved, false, &m.upload.rel);
         }
         let results = match ctx.api.move_files(&requests) {
             Ok(results) => results,
             Err(ApiError::Auth(err)) => return Err(ApiError::Auth(err)),
             Err(err) => {
                 logs::append(&format!("sync: move call failed: {err}"));
-                let mut failed = ctx.move_failed.lock().unwrap_or_else(|p| p.into_inner());
-                failed.extend(group.iter().map(|m| m.upload.rel.clone()));
+                lock(&ctx.move_failed).extend(group.iter().map(|m| m.upload.rel.clone()));
                 out.retry = true;
                 ctx.files_done
                     .fetch_add(group.len() as u64, Ordering::Relaxed);
@@ -1246,15 +1264,8 @@ fn move_remote_all(
                         None => reused += 1,
                     }
                     // A file edited since the hash uploads next round.
-                    if file_fingerprint(&u.abs).ok() == Some((u.local.size, u.local.mtime_ns)) {
-                        state.files.insert(
-                            u.rel.clone(),
-                            Synced {
-                                etag,
-                                size: u.local.size,
-                                mtime_ns: u.local.mtime_ns,
-                            },
-                        );
+                    if Local::read(&u.abs) == Ok(u.local) {
+                        state.files.insert(u.rel.clone(), u.local.synced(etag));
                         reporter.badges.done(&u.rel);
                     } else {
                         out.retry = true;
@@ -1262,30 +1273,14 @@ fn move_remote_all(
                     moved.push(u.rel.clone());
                     out.changed = true;
                 }
-                // No stored copy: the normal case for a new file.
-                Err(err) if m.from.is_none() && err == "Not found." => {
-                    ctx.move_failed
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .insert(u.rel.clone());
-                    plan.uploads.push(Upload {
-                        rel: u.rel.clone(),
-                        abs: u.abs.clone(),
-                        local: u.local,
-                    });
-                }
                 Err(err) => {
-                    let from = m.from.as_deref().unwrap_or("bucket history");
-                    logs::append(&format!("sync: move {from} -> {} failed: {err}", u.rel));
-                    ctx.move_failed
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .insert(u.rel.clone());
-                    plan.uploads.push(Upload {
-                        rel: u.rel.clone(),
-                        abs: u.abs.clone(),
-                        local: u.local,
-                    });
+                    // No stored copy is the normal case for a new file.
+                    if m.from.is_some() || err != "Not found." {
+                        let from = m.from.as_deref().unwrap_or("bucket history");
+                        logs::append(&format!("sync: move {from} -> {} failed: {err}", u.rel));
+                    }
+                    lock(&ctx.move_failed).insert(u.rel.clone());
+                    plan.uploads.push(u.clone());
                     plan.remote_deletes.extend(m.from.clone());
                 }
             }
@@ -1298,7 +1293,7 @@ fn move_remote_all(
             moved.len()
         ));
     }
-    reporter.activity("Moved", &moved);
+    reporter.finished(Direction::Moved, &moved);
     Ok(())
 }
 
@@ -1356,12 +1351,7 @@ impl<'a> UrlBook<'a> {
         let batch = self.batches.partition_point(|range| range.end <= index);
         let range = self.batches[batch].clone();
         let urls = self.signed[batch].get_or_init(|| {
-            if let Some(err) = self
-                .error
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .as_ref()
-            {
+            if let Some(err) = lock(&self.error).as_ref() {
                 return Err(err.to_string());
             }
             self.ctx
@@ -1369,8 +1359,7 @@ impl<'a> UrlBook<'a> {
                 .sign(self.method, &self.paths[range.clone()])
                 .map_err(|err| {
                     let text = err.to_string();
-                    let mut first = self.error.lock().unwrap_or_else(|p| p.into_inner());
-                    first.get_or_insert(err);
+                    lock(&self.error).get_or_insert(err);
                     text
                 })
         });
@@ -1389,214 +1378,190 @@ impl<'a> UrlBook<'a> {
 /// round moves the new bytes.
 const CHANGING: &str = "changed while syncing; will retry";
 
-fn upload_all(
-    ctx: &Ctx,
-    state: &mut SyncState,
-    uploads: &[Upload],
-    reporter: &Reporter,
-    out: &mut Outcome,
-) -> Result<(), ApiError> {
-    if uploads.is_empty() {
-        return Ok(());
-    }
-    let sizes: Vec<u64> = uploads.iter().map(|u| u.local.size).collect();
-    let book = UrlBook::new(
-        ctx,
-        Method::Put,
-        uploads.iter().map(|u| u.rel.clone()).collect(),
-        &sizes,
-    );
-    let jobs: Vec<(usize, &Upload)> = uploads.iter().enumerate().collect();
-    let results = pool::split_map(
-        &jobs,
-        |(_, u)| u.local.size >= BIG_FILE_BYTES,
-        SMALL_WORKERS,
-        BIG_UPLOAD_WORKERS,
-        |&(i, u)| {
-            if ctx.stopping() {
-                return Err("stopped".to_string());
-            }
-            let url = book.url(i)?;
-            reporter.line(format!("Uploading {}", u.rel));
-            let store = ctx.store.for_file(&u.rel, u.local.size);
-            let sent = with_retries(ctx, || store.put_file(&url, &u.abs));
-            ctx.store.file_ended(&u.rel);
-            let result = sent.and_then(|etag| {
-                // Stored bytes must be the bytes that were planned.
-                match file_fingerprint(&u.abs) {
-                    Ok((size, mtime_ns))
-                        if (size, mtime_ns) == (u.local.size, u.local.mtime_ns) =>
-                    {
-                        Ok(etag)
-                    }
-                    _ => Err(CHANGING.to_string()),
-                }
-            });
-            ctx.files_done.fetch_add(1, Ordering::Relaxed);
-            match &result {
-                Ok(_) => {
-                    reporter.badges.done(&u.rel);
-                    reporter.line(format!("Uploaded {}", u.rel))
-                }
-                Err(err) if err == CHANGING => {
-                    reporter.line(format!("Waiting to upload {}", u.rel))
-                }
-                Err(_) if ctx.stopping() => {}
-                Err(err) => reporter.line(format!("Could not sync {}: {err}", u.rel)),
-            }
-            result
-        },
-    );
-    let mut done = 0usize;
-    for ((_, u), result) in jobs.iter().zip(results) {
-        match result {
-            Ok(etag) => {
-                state.files.insert(
-                    u.rel.clone(),
-                    Synced {
-                        etag,
-                        size: u.local.size,
-                        mtime_ns: u.local.mtime_ns,
-                    },
-                );
-                done += 1;
-            }
-            Err(_) if ctx.stopping() => {}
-            Err(err) => {
-                logs::append(&format!("sync: upload {} failed: {err}", u.rel));
-                out.retry = true;
-            }
-        }
-    }
-    out.changed |= done > 0;
-    logs::append(&format!("sync: uploaded {done} file(s)"));
-    book.into_error().map_or(Ok(()), Err)
+/// One file to move over the network.
+trait Job: Sync {
+    const DIR: Direction;
+    const METHOD: Method;
+    fn rel(&self) -> &str;
+    fn size(&self) -> u64;
+    /// Move the file. `url` signs it just before use.
+    fn run(
+        &self,
+        ctx: &Ctx,
+        reporter: &Reporter,
+        url: &dyn Fn() -> Result<String, String>,
+    ) -> Result<Synced, String>;
 }
 
-fn download_all(
+fn transfer_all<J: Job>(
     ctx: &Ctx,
     state: &mut SyncState,
-    downloads: &[Download],
+    files: &[J],
     reporter: &Reporter,
     out: &mut Outcome,
 ) -> Result<(), ApiError> {
-    if downloads.is_empty() {
+    if files.is_empty() {
         return Ok(());
     }
-    let sizes: Vec<u64> = downloads.iter().map(|d| d.remote.size).collect();
-    let book = UrlBook::new(
-        ctx,
-        Method::Get,
-        downloads.iter().map(|d| d.rel.clone()).collect(),
-        &sizes,
-    );
-    let jobs: Vec<(usize, &Download)> = downloads.iter().enumerate().collect();
-    // Each worker downloads, checks and places one file; Ok carries its mtime.
+    let sizes: Vec<u64> = files.iter().map(J::size).collect();
+    let paths = files.iter().map(|f| f.rel().to_string()).collect();
+    let book = UrlBook::new(ctx, J::METHOD, paths, &sizes);
+    let jobs: Vec<(usize, &J)> = files.iter().enumerate().collect();
     let results = pool::split_map(
         &jobs,
-        |(_, d)| d.remote.size >= BIG_FILE_BYTES,
+        |(_, file)| file.size() >= BIG_FILE_BYTES,
         SMALL_WORKERS,
         BIG_WORKERS,
-        |&(i, d)| {
+        |&(i, file)| {
             if ctx.stopping() {
                 return Err("stopped".to_string());
             }
-            let result = download_one(ctx, &book, i, d, reporter);
+            let path = file.rel().to_string();
+            let result = file.run(ctx, reporter, &|| book.url(i));
             ctx.files_done.fetch_add(1, Ordering::Relaxed);
             match &result {
                 Ok(_) => {
-                    reporter.badges.done(&d.rel);
-                    reporter.line(format!("Downloaded {}", d.rel))
+                    reporter.badges.done(&path);
+                    reporter.file(J::DIR, true, &path);
                 }
                 Err(err) if err == CHANGING => {
-                    reporter.line(format!("Waiting to download {}", d.rel))
+                    reporter.line(Activity::Waiting { dir: J::DIR, path });
                 }
                 Err(_) if ctx.stopping() => {}
-                Err(err) => reporter.line(format!("Could not sync {}: {err}", d.rel)),
+                Err(err) => {
+                    let reason = err.clone();
+                    reporter.line(Activity::Failed { path, reason });
+                }
             }
             result
         },
     );
     let mut done = 0usize;
-    for ((_, d), result) in jobs.iter().zip(results) {
+    for (file, result) in files.iter().zip(results) {
         match result {
-            Ok(mtime_ns) => {
-                state.files.insert(
-                    d.rel.clone(),
-                    Synced {
-                        etag: d.remote.etag.clone(),
-                        size: d.remote.size,
-                        mtime_ns,
-                    },
-                );
+            Ok(synced) => {
+                state.files.insert(file.rel().to_string(), synced);
                 done += 1;
             }
             Err(_) if ctx.stopping() => {}
             Err(err) => {
-                logs::append(&format!("sync: download {} failed: {err}", d.rel));
+                logs::append(&format!("sync: {} {}: {err}", J::DIR.verb(false), file.rel()));
                 out.retry = true;
             }
         }
     }
     out.changed |= done > 0;
-    logs::append(&format!("sync: downloaded {done} file(s)"));
+    logs::append(&format!("sync: {} {done} file(s)", J::DIR.verb(true)));
     book.into_error().map_or(Ok(()), Err)
 }
 
-/// Download one file to a temp file next to it, then rename it into place.
-fn download_one(
-    ctx: &Ctx,
-    book: &UrlBook,
-    index: usize,
-    d: &Download,
-    reporter: &Reporter,
-) -> Result<u64, String> {
-    let abs = safe_join(&ctx.root, &d.rel)?;
-    if let Some(parent) = abs.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
+impl Job for Upload {
+    const DIR: Direction = Direction::Up;
+    const METHOD: Method = Method::Put;
+
+    fn rel(&self) -> &str {
+        &self.rel
     }
-    // Temp file next to the target, so the final rename is atomic.
-    let tmp = temp_path_for(&abs);
-    let url = book.url(index)?;
-    reporter.line(format!("Downloading {}", d.rel));
-    // Only a plain MD5 ETag proves the bytes; multipart ETags do not.
-    let md5 = if is_md5_etag(&d.remote.etag) {
-        d.remote.etag.as_str()
-    } else {
-        ""
-    };
-    let store = ctx.store.for_file(&d.rel, d.remote.size);
-    let received = with_retries(ctx, || store.get_file_fast(&url, &tmp, d.remote.size, md5));
-    ctx.store.file_ended(&d.rel);
-    received?;
-    if d.keep_loser {
-        // Upload the losing edit, then the winner again on top of it: the
-        // bucket history then holds the edit this download replaces.
-        let kept = [&abs, &tmp].into_iter().try_for_each(|path| {
-            let urls = ctx
-                .api
-                .sign(Method::Put, std::slice::from_ref(&d.rel))
-                .map_err(|e| format!("sign: {e}"))?;
-            with_retries(ctx, || ctx.store.put_file(&urls[0], path)).map(|_| ())
-        });
-        if let Err(err) = kept {
-            let _ = fs::remove_file(&tmp);
-            return Err(format!("keep the older edit: {err}"));
+
+    fn size(&self) -> u64 {
+        self.local.size
+    }
+
+    fn run(
+        &self,
+        ctx: &Ctx,
+        reporter: &Reporter,
+        url: &dyn Fn() -> Result<String, String>,
+    ) -> Result<Synced, String> {
+        let url = url()?;
+        reporter.file(Self::DIR, false, &self.rel);
+        let store = ctx.store.for_file(&self.rel, self.local.size);
+        let sent = with_retries(ctx, || store.put_file(&url, &self.abs));
+        ctx.store.file_ended(&self.rel);
+        let etag = sent?;
+        // Stored bytes must be the bytes that were planned.
+        if Local::read(&self.abs) != Ok(self.local) {
+            return Err(CHANGING.into());
         }
+        Ok(self.local.synced(etag))
     }
-    // The user edited the file while it downloaded: keep their edit.
-    let now = file_fingerprint(&abs)
-        .ok()
-        .map(|(size, mtime_ns)| Local { size, mtime_ns });
-    if now != d.local {
-        let _ = fs::remove_file(&tmp);
-        return Err(CHANGING.into());
+}
+
+impl Download {
+    /// The state entry for the file now in place at `abs`.
+    fn placed(&self, abs: &Path) -> Synced {
+        Local {
+            size: self.remote.size,
+            mtime_ns: Local::read(abs).map_or(0, |l| l.mtime_ns),
+        }
+        .synced(&*self.remote.etag)
     }
-    if let Err(err) = fs::rename(&tmp, &abs) {
-        let _ = fs::remove_file(&tmp);
-        return Err(format!("place: {err}"));
+}
+
+impl Job for Download {
+    const DIR: Direction = Direction::Down;
+    const METHOD: Method = Method::Get;
+
+    fn rel(&self) -> &str {
+        &self.rel
     }
-    Ok(file_mtime_ns(&abs))
+
+    fn size(&self) -> u64 {
+        self.remote.size
+    }
+
+    /// Download to a temp file next to the target, then rename it into place.
+    fn run(
+        &self,
+        ctx: &Ctx,
+        reporter: &Reporter,
+        url: &dyn Fn() -> Result<String, String>,
+    ) -> Result<Synced, String> {
+        let abs = safe_join(&ctx.root, &self.rel)?;
+        if let Some(parent) = abs.parent() {
+            fs::create_dir_all(parent).map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
+        }
+        // Temp file next to the target, so the final rename is atomic.
+        let tmp = temp_path_for(&abs);
+        let url = url()?;
+        reporter.file(Self::DIR, false, &self.rel);
+        // Only a plain MD5 ETag proves the bytes; multipart ETags do not.
+        let md5 = if is_md5_etag(&self.remote.etag) {
+            self.remote.etag.as_str()
+        } else {
+            ""
+        };
+        let size = self.remote.size;
+        let store = ctx.store.for_file(&self.rel, size);
+        let received = with_retries(ctx, || store.get_file_fast(&url, &tmp, size, md5));
+        ctx.store.file_ended(&self.rel);
+        received?;
+        if self.keep_loser {
+            // Upload the losing edit, then the winner again on top of it: the
+            // bucket history then holds the edit this download replaces.
+            let kept = [&abs, &tmp].into_iter().try_for_each(|path| {
+                let urls = ctx
+                    .api
+                    .sign(Method::Put, std::slice::from_ref(&self.rel))
+                    .map_err(|e| format!("sign: {e}"))?;
+                with_retries(ctx, || ctx.store.put_file(&urls[0], path)).map(|_| ())
+            });
+            if let Err(err) = kept {
+                let _ = fs::remove_file(&tmp);
+                return Err(format!("keep the older edit: {err}"));
+            }
+        }
+        // The user edited the file while it downloaded: keep their edit.
+        if Local::read(&abs).ok() != self.local {
+            let _ = fs::remove_file(&tmp);
+            return Err(CHANGING.into());
+        }
+        if let Err(err) = fs::rename(&tmp, &abs) {
+            let _ = fs::remove_file(&tmp);
+            return Err(format!("place: {err}"));
+        }
+        Ok(self.placed(&abs))
+    }
 }
 
 fn delete_remote_batch(
@@ -1630,7 +1595,7 @@ fn delete_remote_batch(
         "sync: deleted {} file(s) from the bucket",
         done.len()
     ));
-    reporter.activity("Deleted", &done);
+    reporter.finished(Direction::DeletedRemote, &done);
     Ok(())
 }
 
@@ -1662,13 +1627,7 @@ fn parse_rfc3339_ns(text: &str) -> Option<u64> {
     for (i, digit) in fraction.chars().take(9).enumerate() {
         nanos += i64::from(digit.to_digit(10)?) * 10i64.pow(8 - i as u32);
     }
-    // Days from civil date (Howard Hinnant's algorithm).
-    let y = if m <= 2 { y - 1 } else { y };
-    let era = y.div_euclid(400);
-    let yoe = y - era * 400;
-    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + day - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    let days = era * 146_097 + doe - 719_468;
+    let days = logs::days_from_civil(y, m, day);
     let secs = days * 86_400 + h * 3600 + min * 60 + s;
     u64::try_from(secs * 1_000_000_000 + nanos).ok()
 }
@@ -1689,35 +1648,78 @@ fn with_retries<T>(ctx: &Ctx, mut op: impl FnMut() -> Result<T, String>) -> Resu
     }
 }
 
-fn scan_files(root: &Path) -> Result<HashMap<String, PathBuf>, String> {
-    let mut out = HashMap::new();
+/// What a walk of the watch folder found, by path relative to it.
+struct Scan {
+    files: HashMap<String, PathBuf>,
+    /// Folders and names that could not be read, and why. The reason is
+    /// empty for a folder deleted during the walk.
+    unreadable: BTreeMap<String, String>,
+    /// A folder was deleted during the walk: scan again.
+    vanished: bool,
+}
+
+/// Walk the watch folder. Only the root must be readable: one bad subfolder
+/// is reported, and the rest still syncs.
+fn scan_files(root: &Path) -> Result<Scan, String> {
+    let mut scan = Scan {
+        files: HashMap::new(),
+        unreadable: BTreeMap::new(),
+        vanished: false,
+    };
     let mut stack = vec![root.to_path_buf()];
     while let Some(dir) = stack.pop() {
-        let entries = fs::read_dir(&dir).map_err(|e| format!("read_dir {}: {e}", dir.display()))?;
-        for entry in entries {
-            let entry = entry.map_err(|e| e.to_string())?;
-            let path = entry.path();
-            let name = entry.file_name();
-            let name = name.to_string_lossy();
-            if is_ignored(&name) {
-                continue;
+        let Err(err) = scan_dir(root, &dir, &mut scan, &mut stack) else {
+            continue;
+        };
+        if dir == root {
+            return Err(format!("read_dir {}: {err}", dir.display()));
+        }
+        let gone = fs::symlink_metadata(&dir)
+            .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
+        scan.vanished |= gone;
+        let reason = if gone { String::new() } else { err.to_string() };
+        scan.unreadable.insert(display_rel(root, &dir), reason);
+    }
+    // A folder that failed half-way: leave out what was already seen.
+    let Scan { files, unreadable, .. } = &mut scan;
+    files.retain(|rel, _| !under(rel, unreadable));
+    Ok(scan)
+}
+
+fn scan_dir(
+    root: &Path,
+    dir: &Path,
+    scan: &mut Scan,
+    stack: &mut Vec<PathBuf>,
+) -> std::io::Result<()> {
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        if is_ignored(&entry.file_name().to_string_lossy()) {
+            continue;
+        }
+        let ft = entry.file_type()?;
+        let path = entry.path();
+        if !ft.is_dir() && !ft.is_file() {
+            continue;
+        }
+        match normalize_rel_path(path.strip_prefix(root).unwrap_or(&path)) {
+            Ok(_) if ft.is_dir() => stack.push(path),
+            Ok(rel) => {
+                scan.files.insert(rel, path);
             }
-            let ft = entry.file_type().map_err(|e| e.to_string())?;
-            if ft.is_dir() {
-                stack.push(path);
-                continue;
+            Err(reason) => {
+                scan.unreadable.insert(display_rel(root, &path), reason);
             }
-            if !ft.is_file() {
-                continue;
-            }
-            let rel = path
-                .strip_prefix(root)
-                .map_err(|_| "path outside watch root".to_string())?;
-            let rel = normalize_rel_path(rel)?;
-            out.insert(rel, path);
         }
     }
-    Ok(out)
+    Ok(())
+}
+
+/// Path under `root` with "/" separators, also for names that can't sync.
+fn display_rel(root: &Path, path: &Path) -> String {
+    let rel = path.strip_prefix(root).unwrap_or(path);
+    let parts: Vec<_> = rel.iter().map(|part| part.to_string_lossy()).collect();
+    parts.join("/")
 }
 
 /// Delete our temp files under `root`, left when the app was killed mid-download.
@@ -1753,7 +1755,7 @@ fn normalize_rel_path(path: &Path) -> Result<String, String> {
             std::path::Component::Normal(s) => {
                 let s = s.to_string_lossy();
                 if s == ".." || s.contains('\\') {
-                    return Err(format!("invalid path component: {s}"));
+                    return Err("this name can't sync".into());
                 }
                 parts.push(s.to_string());
             }
@@ -1792,26 +1794,6 @@ fn safe_join(root: &Path, rel: &str) -> Result<PathBuf, String> {
         abs.push(part);
     }
     Ok(abs)
-}
-
-fn file_fingerprint(path: &Path) -> Result<(u64, u64), String> {
-    let meta = fs::metadata(path).map_err(|e| format!("stat {}: {e}", path.display()))?;
-    Ok((meta.len(), mtime_ns_from_meta(&meta)))
-}
-
-fn file_mtime_ns(path: &Path) -> u64 {
-    fs::metadata(path)
-        .ok()
-        .map(|meta| mtime_ns_from_meta(&meta))
-        .unwrap_or(0)
-}
-
-fn mtime_ns_from_meta(meta: &fs::Metadata) -> u64 {
-    meta.modified()
-        .ok()
-        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .map(|d| d.as_nanos() as u64)
-        .unwrap_or(0)
 }
 
 /// Sleep up to `total`. Returns early on stop, or on `wake` when given.
@@ -1976,11 +1958,11 @@ mod tests {
         let mut state = SyncState::default();
         state.files.insert("a.txt".into(), tip("e1"));
         let mut remote_map = HashMap::from([("a.txt".to_string(), remote("e1"))]);
-        assert!(!remote_differs(&remote_map, &state));
+        assert!(!remote_differs(&remote_map, &state, &BTreeMap::new()));
         remote_map.insert("a.txt".into(), remote("e2"));
-        assert!(remote_differs(&remote_map, &state));
+        assert!(remote_differs(&remote_map, &state, &BTreeMap::new()));
         remote_map.clear();
-        assert!(remote_differs(&remote_map, &state));
+        assert!(remote_differs(&remote_map, &state, &BTreeMap::new()));
     }
 
     #[test]
@@ -2031,7 +2013,7 @@ mod tests {
         fs::create_dir_all(root.join("sub/nested")).unwrap();
         fs::write(root.join("top.txt"), b"a").unwrap();
         fs::write(root.join("sub/nested/deep.txt"), b"b").unwrap();
-        let files = scan_files(&root).unwrap();
+        let files = scan_files(&root).unwrap().files;
         assert!(files.contains_key("top.txt"));
         assert!(files.contains_key("sub/nested/deep.txt"));
         let _ = fs::remove_dir_all(root);
@@ -2042,9 +2024,73 @@ mod tests {
         let root = temp_root("scan-tmp");
         fs::write(root.join("a.txt"), b"a").unwrap();
         fs::write(temp_path_for(&root.join("a.txt")), b"partial").unwrap();
-        let files = scan_files(&root).unwrap();
+        let files = scan_files(&root).unwrap().files;
         assert_eq!(files.keys().collect::<Vec<_>>(), vec!["a.txt"]);
         let _ = fs::remove_dir_all(root);
+    }
+
+    /// Not seen is not deleted: nothing under a folder that can't be read
+    /// moves or is deleted, on either side. The rest of the folder syncs.
+    #[test]
+    fn an_unreadable_folder_is_left_alone() {
+        let root = temp_root("unreadable");
+        fs::write(root.join("new.txt"), b"new").unwrap();
+        let stop = AtomicBool::new(false);
+        let api = SyncApiClient::new("http://127.0.0.1:1", "unused");
+        let ctx = Ctx::new(root.clone(), api, FileStore::new(), &stop);
+        lock(&ctx.unreadable).insert("locked/deep".into(), "Access is denied.".into());
+        let mut state = SyncState::default();
+        for rel in ["locked/deep/a.txt", "locked/deep/b/c.txt", "locked/deeper.txt"] {
+            state.files.insert(rel.into(), tip("e1"));
+        }
+        let mut remote_map = HashMap::new();
+        for rel in ["locked/deep/a.txt", "locked/deep/other.txt", "locked/deeper.txt"] {
+            remote_map.insert(rel.to_string(), remote("e1"));
+        }
+        let files = scan_files(&root).unwrap().files;
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut out = Outcome::default();
+        let plan = make_plan(&ctx, &mut state, &files, &remote_map, &mut out, &tx);
+        let uploads: Vec<_> = plan.uploads.iter().map(|u| u.rel.as_str()).collect();
+        assert_eq!(uploads, ["new.txt"]);
+        assert!(plan.downloads.is_empty() && plan.local_deletes.is_empty());
+        // Outside the folder a missing file still counts as deleted.
+        assert_eq!(plan.remote_deletes, ["locked/deeper.txt"]);
+        assert_eq!(state.files.len(), 3);
+
+        // Changes under it do not start a scan at every poll.
+        assert!(!remote_differs(&remote_map, &state, &lock(&ctx.unreadable)));
+        assert!(remote_differs(&remote_map, &state, &BTreeMap::new()));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scan_goes_on_past_a_folder_it_cannot_read() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = temp_root("noaccess");
+        let locked = root.join("locked");
+        fs::create_dir(&locked).unwrap();
+        fs::write(locked.join("in.txt"), b"in").unwrap();
+        fs::write(root.join("ok.txt"), b"ok").unwrap();
+        fs::write(root.join("a\\b.txt"), b"bad name").unwrap();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+        let scan = scan_files(&root).unwrap();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(scan.files.keys().collect::<Vec<_>>(), ["ok.txt"]);
+        assert_eq!(scan.unreadable.keys().collect::<Vec<_>>(), ["a\\b.txt", "locked"]);
+        assert!(!scan.vanished);
+        assert!(scan_files(&root.join("missing")).is_err());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn quiet_polls_slow_down_for_backups_and_big_folders() {
+        let secs = Duration::from_secs;
+        assert_eq!(poll_wait(false, secs(0)), secs(4));
+        assert_eq!(poll_wait(true, secs(0)), secs(60));
+        assert_eq!(poll_wait(false, secs(3)), secs(30));
+        assert_eq!(poll_wait(true, secs(40)), secs(120));
     }
 
     #[test]
@@ -2056,7 +2102,7 @@ mod tests {
         fs::write(root.join("~$report.docx"), b"x").unwrap();
         fs::create_dir_all(root.join(".Trashes")).unwrap();
         fs::write(root.join(".Trashes/b.txt"), b"x").unwrap();
-        let files = scan_files(&root).unwrap();
+        let files = scan_files(&root).unwrap().files;
         assert_eq!(files.keys().collect::<Vec<_>>(), vec!["a.txt"]);
         assert!(is_ignored_path("docs/.DS_Store"));
         assert!(!is_ignored_path("docs/a.txt"));
@@ -2219,24 +2265,23 @@ mod tests {
     #[ignore]
     fn backup_folder_e2e() {
         let env = |k: &str| std::env::var(k).unwrap_or_else(|_| panic!("{k} not set"));
-        let (tx, _rx) = std::sync::mpsc::channel();
+        let (tx, rx) = std::sync::mpsc::channel::<AppCommand>();
         let mut reporter = Reporter::new(tx);
         let stop = AtomicBool::new(false);
-        let ctx = Ctx {
-            root: temp_root("e2e-backup"),
-            api: SyncApiClient::new(&env("BST_E2E_API"), &env("BST_E2E_C_TOKEN")),
-            store: FileStore::new(),
-            oversize_logged: Mutex::new(HashSet::new()),
-            stop: &stop,
-            files_done: AtomicU64::new(0),
-            up_skipped: AtomicU64::new(0),
-            move_failed: Mutex::new(HashSet::new()),
-            backup: AtomicBool::new(false),
-        };
+        let ctx = Ctx::new(
+            temp_root("e2e-backup"),
+            SyncApiClient::new(&env("BST_E2E_API"), &env("BST_E2E_C_TOKEN")),
+            FileStore::new(),
+            &stop,
+        );
         let mut st = SyncState::default();
         let mut sync = |st: &mut SyncState| {
             let out = sync_round(&ctx, st, true, &mut reporter).expect("sync");
-            assert!(!out.retry, "sync wanted a retry");
+            let said: Vec<_> = rx
+                .try_iter()
+                .filter(|m| matches!(m, AppCommand::Activity(_)))
+                .collect();
+            assert!(!out.retry, "sync wanted a retry: {said:?}");
         };
         let listed = |ctx: &Ctx| -> HashMap<String, String> {
             let listing = ctx.api.list_files().unwrap();
@@ -2305,33 +2350,32 @@ mod tests {
     #[ignore]
     fn two_device_sync_e2e() {
         let env = |k: &str| std::env::var(k).unwrap_or_else(|_| panic!("{k} not set"));
-        let (tx, _rx) = std::sync::mpsc::channel();
+        let (tx, rx) = std::sync::mpsc::channel::<AppCommand>();
         let mut reporter = Reporter::new(tx);
         let stop = AtomicBool::new(false);
         let device = |tag: &str| {
             let root = temp_root(&format!("e2e-{tag}"));
-            let ctx = Ctx {
+            let ctx = Ctx::new(
                 root,
-                api: SyncApiClient::new(&env("BST_E2E_API"), &env(&format!("BST_E2E_{tag}_TOKEN"))),
-                store: FileStore::new(),
-                oversize_logged: Mutex::new(HashSet::new()),
-                stop: &stop,
-                files_done: AtomicU64::new(0),
-                up_skipped: AtomicU64::new(0),
-                move_failed: Mutex::new(HashSet::new()),
-                backup: AtomicBool::new(false),
-            };
+                SyncApiClient::new(&env("BST_E2E_API"), &env(&format!("BST_E2E_{tag}_TOKEN"))),
+                FileStore::new(),
+                &stop,
+            );
             (ctx, SyncState::default())
         };
         let (a, mut sa) = device("A");
         let (b, mut sb) = device("B");
         let mut sync = |ctx: &Ctx, st: &mut SyncState| {
             let out = sync_round(ctx, st, true, &mut reporter).expect("sync");
-            assert!(!out.retry, "sync wanted a retry");
+            let said: Vec<_> = rx
+                .try_iter()
+                .filter(|m| matches!(m, AppCommand::Activity(_)))
+                .collect();
+            assert!(!out.retry, "sync wanted a retry: {said:?}");
         };
         let same_tree = |x: &Path, y: &Path| {
-            let fx = scan_files(x).unwrap();
-            let fy = scan_files(y).unwrap();
+            let fx = scan_files(x).unwrap().files;
+            let fy = scan_files(y).unwrap().files;
             let mut kx: Vec<_> = fx.keys().collect();
             let mut ky: Vec<_> = fy.keys().collect();
             kx.sort();
@@ -2392,12 +2436,10 @@ mod tests {
         let listed = a.api.list_files().unwrap().files;
         for (tag, ctx, st) in [("A", &a, &sa), ("B", &b, &sb)] {
             assert_eq!(st.files.len(), listed.len(), "{tag} state size");
-            for (rel, abs) in scan_files(&ctx.root).unwrap() {
-                let (size, mtime) = file_fingerprint(&abs).unwrap();
-                let synced = &st.files[&rel];
-                assert_eq!((synced.size, synced.mtime_ns), (size, mtime), "{tag} {rel}");
+            for (rel, abs) in scan_files(&ctx.root).unwrap().files {
                 let remote = listed.iter().find(|f| f.path == rel).unwrap();
-                assert_eq!(synced.etag, remote.etag, "{tag} {rel} etag");
+                let expected = Local::read(&abs).unwrap().synced(&*remote.etag);
+                assert_eq!(st.files[&rel], expected, "{tag} {rel}");
             }
         }
         // No download temp file is left behind on either side.
@@ -2531,17 +2573,12 @@ mod tests {
             std::process::id()
         ));
         let _ = fs::remove_dir_all(&missing);
-        let ctx = Ctx {
-            root: missing,
-            api: SyncApiClient::new("http://127.0.0.1:1", "unused"),
-            store: FileStore::new(),
-            oversize_logged: Mutex::new(HashSet::new()),
-            stop: &stop,
-            files_done: AtomicU64::new(0),
-            up_skipped: AtomicU64::new(0),
-            move_failed: Mutex::new(HashSet::new()),
-            backup: AtomicBool::new(false),
-        };
+        let ctx = Ctx::new(
+            missing,
+            SyncApiClient::new("http://127.0.0.1:1", "unused"),
+            FileStore::new(),
+            &stop,
+        );
         let mut st = SyncState::default();
         let err = sync_round(&ctx, &mut st, true, &mut reporter)
             .err()

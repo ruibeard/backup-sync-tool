@@ -2,9 +2,12 @@ use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use unicode_normalization::char::is_combining_mark;
 use unicode_normalization::UnicodeNormalization;
+
+/// The server keeps a pairing code for this long.
+const APPROVAL_TIMEOUT: Duration = Duration::from_secs(600);
 
 #[derive(Debug, Clone, Serialize)]
 pub struct PairStartRequest {
@@ -52,88 +55,87 @@ pub struct ApprovedPairing {
     pub customer: String,
 }
 
-/// Shared classification of a `GET /api/pair/status/{token}` response.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum PairPollOutcome {
-    Pending,
-    Approved(ApprovedPairing),
-    Failed {
-        message: String,
-        approval_received: bool,
-    },
-}
-
-/// Classify a pairing poll response consistently on Windows and macOS.
-pub fn classify_poll_status(status: PairStatusResponse) -> PairPollOutcome {
-    fn required(value: Option<String>, label: &str) -> Result<String, String> {
+/// Read a `GET /api/pair/status/{token}` answer: `None` while nobody has
+/// approved the request yet.
+fn read_poll_status(status: PairStatusResponse) -> Result<Option<ApprovedPairing>, PairingError> {
+    fn required(value: Option<String>, label: &str) -> Result<String, PairingError> {
         value
             .map(|v| v.trim().to_string())
             .filter(|v| !v.is_empty())
-            .ok_or_else(|| format!("Pairing approved but no {label} was returned."))
+            .ok_or_else(|| {
+                PairingError::new(
+                    PairingErrorKind::ApprovalLost,
+                    format!("Pairing approved but no {label} was returned."),
+                )
+            })
     }
+    let refused = |message: &str| Err(PairingError::new(PairingErrorKind::Refused, message));
 
     match status.status.as_str() {
-        "approved" => {
-            let device_token = match required(status.device_token, "device token") {
-                Ok(v) => v,
-                Err(message) => {
-                    return PairPollOutcome::Failed {
-                        message,
-                        approval_received: true,
-                    };
-                }
-            };
-            let device_uuid = match required(status.device_uuid, "device UUID") {
-                Ok(v) => v,
-                Err(message) => {
-                    return PairPollOutcome::Failed {
-                        message,
-                        approval_received: true,
-                    };
-                }
-            };
-            let customer = match required(status.customer, "customer") {
-                Ok(v) => v,
-                Err(message) => {
-                    return PairPollOutcome::Failed {
-                        message,
-                        approval_received: true,
-                    };
-                }
-            };
-            PairPollOutcome::Approved(ApprovedPairing {
-                device_uuid,
-                device_token,
-                customer,
-            })
-        }
-        "rejected" => PairPollOutcome::Failed {
-            message: "Pairing was rejected.".into(),
-            approval_received: false,
-        },
-        "expired" => PairPollOutcome::Failed {
-            message: "Pairing code expired. Start pairing again.".into(),
-            approval_received: false,
-        },
-        "consumed" => PairPollOutcome::Failed {
-            message: "Pairing credentials were already collected. Start pairing again.".into(),
-            approval_received: true,
-        },
-        "failed" => PairPollOutcome::Failed {
-            message: "Pairing failed on the server. Start pairing again.".into(),
-            approval_received: false,
-        },
-        "pending" | "waiting" | "provisioning" => PairPollOutcome::Pending,
+        "approved" => Ok(Some(ApprovedPairing {
+            device_token: required(status.device_token, "device token")?,
+            device_uuid: required(status.device_uuid, "device UUID")?,
+            customer: required(status.customer, "customer")?,
+        })),
+        "rejected" => refused("Pairing was rejected."),
+        "expired" => refused("Pairing code expired. Start pairing again."),
+        "failed" => refused("Pairing failed on the server. Start pairing again."),
+        "consumed" => Err(PairingError::new(
+            PairingErrorKind::ApprovalLost,
+            "Pairing credentials were already collected. Start pairing again.",
+        )),
+        "pending" | "waiting" | "provisioning" => Ok(None),
         other => {
             crate::logs::append(&format!("Pair poll status: {other}"));
-            PairPollOutcome::Pending
+            Ok(None)
         }
     }
+}
+
+/// Ask the server until someone approves or refuses this computer.
+/// `on_wait` runs before each question; it may set `cancel`.
+pub fn wait_for_approval(
+    api_base: &str,
+    start: &PairStartResponse,
+    cancel: &AtomicBool,
+    mut on_wait: impl FnMut(),
+) -> Result<ApprovedPairing, PairingError> {
+    let deadline = Instant::now() + APPROVAL_TIMEOUT;
+    let pause = Duration::from_millis(start.poll_interval_ms.clamp(1_000, 10_000));
+    let mut failing = false;
+    while Instant::now() < deadline {
+        std::thread::sleep(pause);
+        on_wait();
+        match poll_pairing(api_base, &start.poll_token, cancel).and_then(read_poll_status) {
+            Ok(Some(approved)) => return Ok(approved),
+            Ok(None) => failing = false,
+            Err(err) if err.is_transient() => {
+                if !failing {
+                    crate::logs::append(&format!("Pair poll failed, trying again: {err}"));
+                }
+                failing = true;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    Err(PairingError::new(
+        PairingErrorKind::TimedOut,
+        format!(
+            "Pairing timed out.\nCode: {}\nApprove URL: {}",
+            start.code, start.approve_url
+        ),
+    ))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PairingErrorKind {
     Cancelled,
+    /// Rejected or expired: nothing changed on the server.
+    Refused,
+    /// Approved, but the new credentials did not reach this computer. The
+    /// server may have dropped the old ones.
+    ApprovalLost,
+    TimedOut,
     InvalidRequest,
     Network,
     Http,
@@ -163,7 +165,8 @@ impl PairingError {
         Self::new(PairingErrorKind::Cancelled, "Pairing cancelled.")
     }
 
-    pub fn is_retryable(&self) -> bool {
+    /// Worth asking again: the network or the server had a problem.
+    fn is_transient(&self) -> bool {
         match self.kind {
             PairingErrorKind::Network | PairingErrorKind::ResponseBody => true,
             PairingErrorKind::Http => self
@@ -171,10 +174,6 @@ impl PairingError {
                 .is_some_and(|status| status == 408 || status == 429 || status >= 500),
             _ => false,
         }
-    }
-
-    pub fn is_transient(&self) -> bool {
-        self.is_retryable()
     }
 }
 
@@ -315,7 +314,7 @@ fn log_control_plane_mismatch(api_base: &str, start: &PairStartResponse) {
     }
 }
 
-pub fn poll_pairing_cancellable(
+fn poll_pairing(
     api_base: &str,
     poll_token: &str,
     cancel: &AtomicBool,
@@ -477,8 +476,7 @@ mod tests {
     #[test]
     fn cancellation_is_typed_before_network_io() {
         let cancel = AtomicBool::new(true);
-        let err =
-            poll_pairing_cancellable("https://example.invalid", "token", &cancel).unwrap_err();
+        let err = poll_pairing("https://example.invalid", "token", &cancel).unwrap_err();
         assert_eq!(err.kind, PairingErrorKind::Cancelled);
         assert!(!err.is_transient());
     }
@@ -499,56 +497,27 @@ mod tests {
     }
 
     #[test]
-    fn classify_poll_status_validates_approval_and_terminal_states() {
-        let ok = classify_poll_status(PairStatusResponse {
-            status: "approved".into(),
-            device_token: Some("tok".into()),
-            device_uuid: Some("uuid-1".into()),
-            customer: Some("shop-1".into()),
-        });
+    fn poll_status_validates_approval_and_terminal_states() {
+        let answer = |status: &str, uuid: Option<&str>| {
+            read_poll_status(PairStatusResponse {
+                status: status.into(),
+                device_token: Some("tok".into()),
+                device_uuid: uuid.map(Into::into),
+                customer: Some("shop-1".into()),
+            })
+        };
         assert_eq!(
-            ok,
-            PairPollOutcome::Approved(ApprovedPairing {
+            answer("approved", Some("uuid-1")),
+            Ok(Some(ApprovedPairing {
                 device_uuid: "uuid-1".into(),
                 device_token: "tok".into(),
                 customer: "shop-1".into(),
-            })
+            }))
         );
-
-        let missing = classify_poll_status(PairStatusResponse {
-            status: "approved".into(),
-            device_token: Some("tok".into()),
-            device_uuid: None,
-            customer: Some("shop-1".into()),
-        });
-        assert!(matches!(
-            missing,
-            PairPollOutcome::Failed {
-                approval_received: true,
-                ..
-            }
-        ));
-
-        let pending = classify_poll_status(PairStatusResponse {
-            status: "pending".into(),
-            device_token: None,
-            device_uuid: None,
-            customer: None,
-        });
-        assert_eq!(pending, PairPollOutcome::Pending);
-
-        let rejected = classify_poll_status(PairStatusResponse {
-            status: "rejected".into(),
-            device_token: None,
-            device_uuid: None,
-            customer: None,
-        });
-        assert!(matches!(
-            rejected,
-            PairPollOutcome::Failed {
-                approval_received: false,
-                ..
-            }
-        ));
+        assert_eq!(answer("pending", None), Ok(None));
+        let kind = |status, uuid| answer(status, uuid).unwrap_err().kind;
+        assert_eq!(kind("approved", None), PairingErrorKind::ApprovalLost);
+        assert_eq!(kind("consumed", None), PairingErrorKind::ApprovalLost);
+        assert_eq!(kind("rejected", None), PairingErrorKind::Refused);
     }
 }

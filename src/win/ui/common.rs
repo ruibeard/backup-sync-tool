@@ -302,7 +302,6 @@ const SETUP_BTN_IDS: [u16; 3] = [IDC_SETUP_QR, IDC_SETUP_PICK, IDC_SETUP_CHANGE]
 const PAUSE_BTN_W: i32 = 76;
 const PAUSE_BTN_GAP: i32 = 10;
 
-const WM_APP_LOG: u32 = WM_APP + 10;
 const WM_APP_CONNECTED: u32 = WM_APP + 11;
 const WM_APP_UPDATE: u32 = WM_APP + 12;
 const WM_APP_REMOTE_FOLDER: u32 = WM_APP + 13;
@@ -490,7 +489,6 @@ const MAX_ACTIVITY_ROWS: usize = crate::activity_log::MAX_ROWS;
 const ACTIVITY_KEEP_SECS: u64 = crate::activity_log::KEEP_SECS;
 const ACTIVITY_ROW_H_DONE: i32 = 30;
 const ACTIVITY_ROW_H_ACTIVE: i32 = 40;
-const ACTIVITY_ROW_H_ERROR: i32 = 48;
 const ACTIVITY_PAD_LEFT: i32 = 12;
 const ACTIVITY_PAD_RIGHT: i32 = 10;
 const ACTIVITY_STATUS_W: i32 = 96;
@@ -510,15 +508,11 @@ struct ActivityRow {
     label: String,
     kind: ActivityKind,
     pct: Option<u8>,
-    /// Short error detail for an item that needs attention.
-    detail: Option<String>,
-    /// Match key for replacing an in-flight sync row.
-    replace_key: Option<String>,
     /// Unix seconds when the row finished; `None` while it runs.
     at: Option<u64>,
     /// Path under the watch folder; double-click opens it.
     path: Option<String>,
-    /// Up / down / delete arrow.
+    /// Up / down / delete arrow, "!" or "i".
     icon: &'static str,
 }
 
@@ -535,7 +529,7 @@ struct WndState {
     app: crate::app::AppHandle,
     config: Config,
     sync_engine: Option<crate::sync::SyncEngine>,
-    update_url: Option<String>,
+    update: Option<crate::updater::UpdateInfo>,
     connected: bool,
     /// Engine started, server not answered yet: not an error.
     connecting: bool,
@@ -673,21 +667,13 @@ fn setup_button_id(step: usize, button: &crate::setup_guide::StepButton) -> u16 
 
 struct PairResult {
     pair_id: u64,
-    device_uuid: String,
-    device_token: String,
-    customer: String,
+    result: std::result::Result<crate::pairing::ApprovedPairing, crate::pairing::PairingError>,
 }
 
 struct PairStarted {
     pair_id: u64,
     code: String,
     approve_url: String,
-}
-
-struct PairError {
-    pair_id: u64,
-    message: String,
-    approval_received: bool,
 }
 
 struct PairQrState {

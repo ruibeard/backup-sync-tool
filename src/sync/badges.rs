@@ -66,7 +66,7 @@ pub fn clear() {
 
 impl Badges {
     fn lock(&self) -> MutexGuard<'_, Inner> {
-        self.inner.lock().unwrap_or_else(|p| p.into_inner())
+        super::lock(&self.inner)
     }
 
     /// Drop the status of another watch folder.

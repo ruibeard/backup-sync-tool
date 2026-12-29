@@ -208,12 +208,11 @@ unsafe extern "system" fn wnd_proc(
         }
 
         tray::WM_TRAY => on_tray(hwnd, lparam),
-        WM_APP_LOG => on_app_log(hwnd, lparam),
         WM_APP_CONNECTED => on_app_connected(hwnd, wparam),
         WM_APP_UPDATE => on_app_update(hwnd, wparam, lparam),
         WM_APP_REMOTE_FOLDER => on_app_remote_folder(hwnd, lparam),
         WM_APP_PAIR_STARTED => on_app_pair_started(hwnd, lparam),
-        WM_APP_PAIR_RESULT => on_app_pair_result(hwnd, wparam, lparam),
+        WM_APP_PAIR_RESULT => on_app_pair_result(hwnd, lparam),
         WM_APP_APP_SNAPSHOT => on_app_snapshot(hwnd, lparam),
         WM_TIMER => on_timer(hwnd, wparam),
 

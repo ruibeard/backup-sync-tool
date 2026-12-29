@@ -3,108 +3,41 @@ unsafe fn draw_activity_text(hdc: HDC, rc: &mut RECT, text: &str, format: DRAW_T
     DrawTextW(hdc, &mut wide, rc, format);
 }
 
-use crate::app::unix_now;
-
-fn activity_time_label(at: u64) -> String {
-    crate::app::time_label(at)
-}
+use crate::app::{time_label, unix_now, Activity};
 
 /// Fill the list from the file at startup, newest first.
 unsafe fn load_activity_history(hwnd: HWND) {
-    for (at, msg) in &crate::activity_log::read() {
-        if let Some((key, row)) = row_from_log_message(msg, *at) {
-            insert_activity_row(stmut(hwnd), key.as_deref(), row);
-        }
+    for (at, activity) in &crate::activity_log::read() {
+        insert_activity_row(stmut(hwnd), activity_row(activity, *at));
     }
     refresh_activity_listbox(hwnd);
 }
 
 fn activity_row_height(row: &ActivityRow) -> i32 {
     match row.kind {
-        ActivityKind::Error if row.detail.is_some() => ACTIVITY_ROW_H_ERROR,
+        ActivityKind::Syncing => ACTIVITY_ROW_H_ACTIVE,
         ActivityKind::Done | ActivityKind::Info | ActivityKind::Error => ACTIVITY_ROW_H_DONE,
-        _ => ACTIVITY_ROW_H_ACTIVE,
-    }
-}
-
-fn activity_icon_char(row: &ActivityRow) -> &'static str {
-    match row.kind {
-        ActivityKind::Error => "!",
-        ActivityKind::Info => "i",
-        // Up, down or delete arrow: green when done, grey while it moves.
-        ActivityKind::Syncing | ActivityKind::Done => row.icon,
     }
 }
 
 /// `at` is when the line arrived; rows still running get no time.
-fn row_from_log_message(message: &str, at: u64) -> Option<(Option<String>, ActivityRow)> {
-    use crate::app::Activity;
-    match crate::app::parse_activity(message)? {
-        Activity::File { dir, done, path } => {
-            let key = format!("file:{path}");
-            Some((
-                Some(key.clone()),
-                ActivityRow {
-                    label: dir.label(done, crate::app::file_name(path)),
-                    kind: if done {
-                        ActivityKind::Done
-                    } else {
-                        ActivityKind::Syncing
-                    },
-                    pct: None,
-                    detail: None,
-                    replace_key: Some(key),
-                    at: done.then_some(at),
-                    path: Some(path.to_string()),
-                    icon: dir.icon(),
-                },
-            ))
+fn activity_row(activity: &Activity, at: u64) -> ActivityRow {
+    let (kind, icon) = match activity {
+        // Up, down or delete arrow: green when done, grey while it moves.
+        Activity::File { dir, done: true, .. } => (ActivityKind::Done, dir.icon()),
+        Activity::File { dir, .. } | Activity::Waiting { dir, .. } => {
+            (ActivityKind::Syncing, dir.icon())
         }
-        Activity::Waiting { dir, path } => {
-            let key = format!("file:{path}");
-            Some((
-                Some(key.clone()),
-                ActivityRow {
-                    label: format!("{} changed, will retry", crate::app::file_name(path)),
-                    kind: ActivityKind::Syncing,
-                    pct: None,
-                    detail: None,
-                    replace_key: Some(key),
-                    at: None,
-                    path: Some(path.to_string()),
-                    icon: dir.icon(),
-                },
-            ))
-        }
-        Activity::Failed { path, reason } => {
-            let key = format!("file:{path}");
-            Some((
-                Some(key.clone()),
-                ActivityRow {
-                    label: crate::app::failed_label(path, reason),
-                    kind: ActivityKind::Error,
-                    pct: None,
-                    detail: None,
-                    replace_key: Some(key),
-                    at: Some(at),
-                    path: Some(path.to_string()),
-                    icon: "!",
-                },
-            ))
-        }
-        Activity::Info(message) => Some((
-            None,
-            ActivityRow {
-                label: message.to_string(),
-                kind: ActivityKind::Info,
-                pct: None,
-                detail: None,
-                replace_key: None,
-                at: Some(at),
-                path: None,
-                icon: "i",
-            },
-        )),
+        Activity::Failed { .. } => (ActivityKind::Error, "!"),
+        Activity::Info(_) => (ActivityKind::Info, "i"),
+    };
+    ActivityRow {
+        label: activity.label(),
+        kind,
+        pct: None,
+        at: activity.is_finished().then_some(at),
+        path: activity.path().map(str::to_string),
+        icon,
     }
 }
 
@@ -127,17 +60,16 @@ unsafe fn refresh_activity_listbox(hwnd: HWND) {
 }
 
 /// Newest first. A finished row moves to the top, so the list reads in the
-/// order things ended; a running row updates in place.
-fn insert_activity_row(st: &mut WndState, key: Option<&str>, row: ActivityRow) {
+/// order things ended; a running row updates in place. One row per file.
+fn insert_activity_row(st: &mut WndState, row: ActivityRow) {
     if st.activity_show_empty {
         st.activity_show_empty = false;
         st.activity_rows.clear();
     }
-    let old = key.and_then(|k| {
-        st.activity_rows
-            .iter()
-            .position(|r| r.replace_key.as_deref() == Some(k))
-    });
+    let old = st
+        .activity_rows
+        .iter()
+        .position(|r| r.path.is_some() && r.path == row.path);
     match old {
         Some(idx) if row.at.is_none() => st.activity_rows[idx] = row,
         Some(idx) => {
@@ -169,11 +101,9 @@ unsafe fn apply_file_progress(hwnd: HWND, pct: &std::collections::HashMap<String
     }
 }
 
-unsafe fn apply_activity_log(hwnd: HWND, at: u64, message: &str) {
-    let Some((key, row)) = row_from_log_message(message, at) else {
-        return;
-    };
-    insert_activity_row(stmut(hwnd), key.as_deref(), row);
+unsafe fn apply_activity_log(hwnd: HWND, at: u64, activity: &Activity) {
+    let row = activity_row(activity, at);
+    insert_activity_row(stmut(hwnd), row);
     refresh_activity_listbox(hwnd);
 }
 
@@ -241,7 +171,6 @@ unsafe fn draw_activity_row(
     let done = row.kind == ActivityKind::Done;
     let is_error = row.kind == ActivityKind::Error;
     let show_bar = row.kind == ActivityKind::Syncing;
-    let icon = activity_icon_char(row);
     SetBkMode(hdc, TRANSPARENT);
 
     let mut top_line = *rc;
@@ -250,8 +179,6 @@ unsafe fn draw_activity_row(
     top_line.top += 5;
     top_line.bottom = if show_bar {
         rc.bottom - 9
-    } else if is_error && row.detail.is_some() {
-        rc.bottom - 14
     } else {
         rc.bottom - 5
     };
@@ -275,7 +202,7 @@ unsafe fn draw_activity_row(
     draw_activity_text(
         hdc,
         &mut icon_rc,
-        icon,
+        row.icon,
         DT_LEFT | DT_VCENTER | DT_SINGLELINE,
     );
 
@@ -302,21 +229,16 @@ unsafe fn draw_activity_row(
     );
 
     if show_bar {
-        let status = if let Some(pct) = row.pct {
-            Some(format!("{pct}%"))
-        } else {
-            None
-        };
-        if let Some(status) = status {
+        if let Some(pct) = row.pct {
             let of_status = SelectObject(hdc, hf_status);
-            SetTextColor(hdc, COLORREF(if done { C_GREEN } else { C_STATUS_MUTED }));
+            SetTextColor(hdc, COLORREF(C_STATUS_MUTED));
             let mut pct_rc = top_line;
             pct_rc.left = status_left;
             pct_rc.right = status_right;
             draw_activity_text(
                 hdc,
                 &mut pct_rc,
-                &status,
+                &format!("{pct}%"),
                 DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
             );
             SelectObject(hdc, of_status);
@@ -361,7 +283,7 @@ unsafe fn draw_activity_row(
             let _ = DeleteObject(br_fill);
         }
     } else if let Some(at) = row.at {
-        let time = activity_time_label(at);
+        let time = time_label(at);
         let of_status = SelectObject(hdc, hf_status);
         SetTextColor(hdc, COLORREF(C_STATUS_MUTED));
         let mut time_rc = top_line;
@@ -535,12 +457,5 @@ unsafe fn open_activity_row(hwnd: HWND) {
     let Some(target) = activity_row_target(hwnd, idx as usize) else {
         return;
     };
-    let _ = windows::Win32::UI::Shell::ShellExecuteW(
-        Some(hwnd),
-        w!("open"),
-        &hstring(&target.to_string_lossy()),
-        None,
-        None,
-        SW_SHOWNORMAL,
-    );
+    open_target(hwnd, &target.to_string_lossy());
 }

@@ -120,7 +120,7 @@ fn default_true() -> bool {
     true
 }
 
-fn default_pair_api_base() -> String {
+pub fn default_pair_api_base() -> String {
     "https://box.rui.cam".to_string()
 }
 

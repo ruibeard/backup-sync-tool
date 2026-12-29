@@ -22,7 +22,7 @@ where
                 let i = next.fetch_add(1, Ordering::Relaxed);
                 let Some(item) = items.get(i) else { break };
                 let result = f(item);
-                *slots[i].lock().unwrap_or_else(|p| p.into_inner()) = Some(result);
+                *super::lock(&slots[i]) = Some(result);
             });
         }
     });

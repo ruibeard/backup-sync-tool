@@ -1,9 +1,13 @@
 use std::fs::{self, OpenOptions};
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock, RwLock};
 
-static LOG_WRITE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+/// Daily log files older than this are deleted.
+const KEEP_DAYS: i64 = 30;
+
+/// Held while writing. The value is the day of the last clean-up.
+static LOG_WRITE_LOCK: Mutex<i64> = Mutex::new(0);
 static REGISTERED_SECRETS: OnceLock<RwLock<Vec<String>>> = OnceLock::new();
 
 /// Register a runtime credential for exact-value redaction. Values are kept in
@@ -23,14 +27,19 @@ pub fn register_secret(value: &str) {
 
 pub fn append(message: &str) {
     let message = redact(message).replace(['\r', '\n'], " ");
-    let _guard = LOG_WRITE_LOCK
-        .get_or_init(|| Mutex::new(()))
+    let mut cleaned = LOG_WRITE_LOCK
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let _ = fs::create_dir_all(logs_dir());
-    let path = log_file_path();
+    let dir = ensure_logs_dir();
+    let now = crate::app::unix_now();
+    let today = (now / 86_400) as i64;
+    if *cleaned != today {
+        *cleaned = today;
+        remove_old_logs(&dir, today);
+    }
+    let path = dir.join(format!("{}.log", day_stamp(today)));
     if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path) {
-        let _ = writeln!(file, "{}  {}", timestamp(), message);
+        let _ = writeln!(file, "{}  {}", timestamp(now), message);
     }
 }
 
@@ -128,29 +137,31 @@ fn logs_dir() -> PathBuf {
     crate::paths::app_support_dir().join("logs")
 }
 
-fn log_file_path() -> PathBuf {
-    let mut path = logs_dir();
-    path.push(format!("{}.log", day_stamp()));
-    path
+/// Delete the daily files from more than `KEEP_DAYS` ago. Other files stay.
+fn remove_old_logs(dir: &Path, today: i64) {
+    let oldest = day_stamp(today - KEEP_DAYS);
+    for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+        let name = entry.file_name();
+        let Some(day) = name.to_str().and_then(|name| name.strip_suffix(".log")) else {
+            continue;
+        };
+        let is_day = day.len() == 10
+            && day.bytes().enumerate().all(|(i, b)| match i {
+                4 | 7 => b == b'-',
+                _ => b.is_ascii_digit(),
+            });
+        if is_day && day < oldest.as_str() {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
 }
 
-fn day_stamp() -> String {
-    use std::time::{SystemTime, UNIX_EPOCH};
-    let secs = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs() as i64;
-    let days = secs.div_euclid(86_400);
+fn day_stamp(days: i64) -> String {
     let (year, month, day) = civil_from_days(days);
     format!("{year:04}-{month:02}-{day:02}")
 }
 
-fn timestamp() -> String {
-    use std::time::{SystemTime, UNIX_EPOCH};
-    let secs = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs();
+fn timestamp(secs: u64) -> String {
     format!(
         "{:02}:{:02}:{:02}",
         (secs / 3600) % 24,
@@ -159,6 +170,17 @@ fn timestamp() -> String {
     )
 }
 
+/// Days since 1970-01-01 for a date (Howard Hinnant's algorithm).
+pub fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+/// The other way round.
 fn civil_from_days(days: i64) -> (i32, u32, u32) {
     let z = days + 719_468;
     let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
@@ -173,9 +195,36 @@ fn civil_from_days(days: i64) -> (i32, u32, u32) {
     (year as i32, m as u32, d as u32)
 }
 
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(test)]
 mod tests {
-    use super::{redact, redact_named_value, register_secret};
+    use super::*;
+
+    #[test]
+    fn dates_convert_both_ways() {
+        assert_eq!(day_stamp(0), "1970-01-01");
+        for days in [-1, 11_016, 11_017, 20_816] {
+            let (y, m, d) = civil_from_days(days);
+            assert_eq!(days_from_civil(y.into(), m.into(), d.into()), days);
+        }
+    }
+
+    #[test]
+    fn only_old_daily_logs_are_deleted() {
+        let dir = std::env::temp_dir().join(format!("bst-logs-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let today = days_from_civil(2026, 3, 31);
+        for name in ["2026-02-28.log", "2026-03-01.log", "2026-03-31.log", "notes.log", "2020-01-01.txt"] {
+            fs::write(dir.join(name), "x").unwrap();
+        }
+        remove_old_logs(&dir, today);
+        let mut left: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        left.sort();
+        assert_eq!(left, ["2020-01-01.txt", "2026-03-01.log", "2026-03-31.log", "notes.log"]);
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn redacts_structured_and_registered_credentials() {

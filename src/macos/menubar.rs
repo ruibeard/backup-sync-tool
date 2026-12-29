@@ -302,10 +302,7 @@ pub fn run(start_minimized: bool) {
             shared_up.update_available.store(true, Ordering::SeqCst);
             refresh_status_window(&shared_up);
             if auto {
-                tip(&shared_up.tray, &format!("Downloading v{}…", info.version));
-                if let Err(err) = updater::download_and_replace(&info.url, |_| {}) {
-                    tip(&shared_up.tray, &format!("Update failed: {err}"));
-                }
+                install_update(&shared_up, &info);
             }
         }
         CheckResult::UpToDate => {
@@ -415,10 +412,10 @@ fn snapshot_from(host: &SyncHost, update_available: bool) -> StatusSnapshot {
     let paired = host.is_paired();
     let connected = matches!(app.connection, crate::app::ConnectionState::Connected);
     let server_status = match &app.connection {
-        crate::app::ConnectionState::ReconnectRequired { .. } => "Reconnect required".into(),
+        crate::app::ConnectionState::ReconnectRequired => "Reconnect required".into(),
         crate::app::ConnectionState::Connecting => "Connecting…".into(),
         crate::app::ConnectionState::Connected => app.connected_label().into(),
-        crate::app::ConnectionState::Disconnected if app.folder_state == "missing_folder" => {
+        crate::app::ConnectionState::Disconnected if app.folder_missing => {
             "Watch folder not found".into()
         }
         crate::app::ConnectionState::Disconnected if paired => "Offline, retrying…".into(),
@@ -434,6 +431,7 @@ fn snapshot_from(host: &SyncHost, update_available: bool) -> StatusSnapshot {
         paired,
         connected,
         server_status,
+        reconnect: app.connection == crate::app::ConnectionState::ReconnectRequired,
         start_at_login: host.config.start_with_windows,
         auto_update: host.config.auto_update,
         activity_lines: app.activity.iter().rev().cloned().collect(),
@@ -459,12 +457,7 @@ fn snapshot_from(host: &SyncHost, update_available: bool) -> StatusSnapshot {
         } else {
             String::new()
         },
-        pairing: matches!(
-            app.pairing,
-            crate::app::PairingState::Starting
-                | crate::app::PairingState::AwaitingApproval { .. }
-                | crate::app::PairingState::Applying
-        ),
+        pairing: app.pairing,
     }
 }
 
@@ -615,15 +608,8 @@ fn start_set_control_plane(shared: &Shared) {
         let current = shared
             .host
             .lock()
-            .map(|h| {
-                let base = h.config.pair_api_base.trim();
-                if base.is_empty() {
-                    "https://box.rui.cam".into()
-                } else {
-                    h.config.pair_api_base.clone()
-                }
-            })
-            .unwrap_or_else(|_| "https://box.rui.cam".into());
+            .map(|h| h.config.pair_api_base.clone())
+            .unwrap_or_else(|_| config::default_pair_api_base());
         let Some(raw) = notify::prompt_url(
             "Control plane URL",
             "Laravel site root used for pairing (not /api).",
@@ -744,14 +730,14 @@ fn start_pair(shared: &Shared) {
                     .host
                     .lock()
                     .map(|h| h.config.pair_api_base.clone())
-                    .unwrap_or_else(|_| "https://box.rui.cam".into());
+                    .unwrap_or_else(|_| config::default_pair_api_base());
                 let Some(raw) = notify::prompt_url(
                     "Change Server",
                     "Control plane URL used for pairing.",
                     &current,
                 ) else {
                     if let Ok(host) = shared.host.lock() {
-                        host.cancel_pairing();
+                        host.pairing_ended();
                     }
                     shared.busy.store(false, Ordering::SeqCst);
                     set_icon(&shared.tray, &shared.icons, IconKind::Idle);
@@ -773,7 +759,7 @@ fn start_pair(shared: &Shared) {
             }
             PairAttempt::Cancelled => {
                 if let Ok(host) = shared.host.lock() {
-                    host.cancel_pairing();
+                    host.pairing_ended();
                 }
                 logs::append("Pairing cancelled by user; existing connection retained");
                 tip(&shared.tray, "Pairing cancelled");
@@ -783,7 +769,7 @@ fn start_pair(shared: &Shared) {
             }
             PairAttempt::Failed(err) => {
                 if let Ok(host) = shared.host.lock() {
-                    host.pairing_failed(err.clone(), true);
+                    host.pairing_ended();
                 }
                 notify::pair_failed(&err);
                 tip(&shared.tray, &format!("Pair failed: {err}"));
@@ -811,12 +797,7 @@ fn run_pair_attempt(shared: &Shared) -> PairAttempt {
             Ok(host) => host,
             Err(_) => return PairAttempt::Failed("host lock poisoned".into()),
         };
-        let api_base = if h.config.pair_api_base.trim().is_empty() {
-            "https://box.rui.cam".into()
-        } else {
-            h.config.pair_api_base.clone()
-        };
-        (h.pair_start_request(&cancel), api_base)
+        (h.pair_start_request(&cancel), h.config.pair_api_base.clone())
     };
     let start = match start {
         Ok(start) => start,
@@ -828,58 +809,36 @@ fn run_pair_attempt(shared: &Shared) -> PairAttempt {
     notify::pair_started(&start.code, &start.approve_url, &api_base);
     // The 2 s tick skips while pairing: show "Waiting for approval…" now.
     refresh_status_window(shared);
-    let sleep_ms = start.poll_interval_ms.clamp(1000, 10_000);
-    let deadline = std::time::Instant::now() + Duration::from_secs(600);
-    loop {
-        if std::time::Instant::now() > deadline {
-            return PairAttempt::Failed(format!(
-                "Pairing timed out.\nCode: {}\nApprove URL: {}",
-                start.code, start.approve_url
-            ));
+    let mut action = None;
+    let result = crate::pairing::wait_for_approval(&api_base, &start, &cancel, || {
+        action = notify::take_pair_panel_action();
+        if action.is_some() {
+            cancel.store(true, Ordering::Release);
+        } else {
+            tip(&shared.tray, &waiting);
         }
-        thread::sleep(Duration::from_millis(sleep_ms));
-        match notify::take_pair_panel_action() {
-            Some(notify::PairPanelAction::Cancel) => {
-                cancel.store(true, Ordering::Release);
-                return PairAttempt::Cancelled;
-            }
-            Some(notify::PairPanelAction::ChangeServer) => {
-                cancel.store(true, Ordering::Release);
-                return PairAttempt::ChangeServer;
-            }
-            None => {}
-        }
-        let status = match crate::pairing::poll_pairing_cancellable(
-            &api_base,
-            &start.poll_token,
-            &cancel,
-        ) {
-            Ok(status) => status,
-            Err(err) if err.kind == crate::pairing::PairingErrorKind::Cancelled => {
-                return PairAttempt::Cancelled;
-            }
-            Err(err) if err.is_transient() => {
-                logs::append(&format!("Pair poll retry: {err}"));
-                continue;
-            }
-            Err(err) => return PairAttempt::Failed(err.to_string()),
-        };
-        match crate::pairing::classify_poll_status(status) {
-            crate::pairing::PairPollOutcome::Approved(approved) => {
-                let result = shared
-                    .host
-                    .lock()
-                    .map_err(|_| "host lock poisoned".to_string())
-                    .and_then(|mut host| host.pair_apply_and_sync(approved));
-                return result
-                    .map(|_| PairAttempt::Complete)
-                    .unwrap_or_else(PairAttempt::Failed);
-            }
-            crate::pairing::PairPollOutcome::Failed { message, .. } => {
-                return PairAttempt::Failed(message);
-            }
-            crate::pairing::PairPollOutcome::Pending => tip(&shared.tray, &waiting),
-        }
+    });
+    match result {
+        Ok(approved) => shared
+            .host
+            .lock()
+            .map_err(|_| "host lock poisoned".to_string())
+            .and_then(|mut host| host.pair_apply_and_sync(approved))
+            .map_or_else(PairAttempt::Failed, |()| PairAttempt::Complete),
+        Err(err) if err.kind == crate::pairing::PairingErrorKind::Cancelled => match action {
+            Some(notify::PairPanelAction::ChangeServer) => PairAttempt::ChangeServer,
+            _ => PairAttempt::Cancelled,
+        },
+        Err(err) => PairAttempt::Failed(err.to_string()),
+    }
+}
+
+/// Success ends the process; a failure leaves this version running.
+fn install_update(shared: &Shared, update: &updater::UpdateInfo) {
+    tip(&shared.tray, &format!("Downloading v{}…", update.version));
+    if let Err(err) = updater::download_and_replace(update) {
+        logs::append(&format!("Update failed: {err}"));
+        tip(&shared.tray, &format!("Update failed: {err}"));
     }
 }
 
@@ -891,10 +850,7 @@ fn start_update(shared: &Shared) {
             CheckResult::UpdateAvailable(info) => {
                 shared.update_available.store(true, Ordering::SeqCst);
                 refresh_status_window(&shared);
-                tip(&shared.tray, &format!("Downloading v{}…", info.version));
-                if let Err(err) = updater::download_and_replace(&info.url, |_| {}) {
-                    tip(&shared.tray, &format!("Update failed: {err}"));
-                }
+                install_update(&shared, &info);
             }
             CheckResult::UpToDate => {
                 shared.update_available.store(false, Ordering::SeqCst);
@@ -1294,9 +1250,9 @@ fn recent_files(s: &StatusSnapshot) -> Vec<(crate::app::Direction, String, u64)>
     let mut seen = std::collections::HashSet::new();
     let mut out = Vec::new();
     for (at, line) in &s.activity_lines {
-        if let Some(Activity::File { dir, done: true, path }) = crate::app::parse_activity(line) {
-            if seen.insert(path.to_string()) {
-                out.push((dir, path.to_string(), *at));
+        if let Activity::File { dir, done: true, path } = line {
+            if seen.insert(path) {
+                out.push((*dir, path.clone(), *at));
                 if out.len() == RECENT_ROWS {
                     break;
                 }

@@ -5,11 +5,11 @@ unsafe fn on_command(hwnd: HWND, wp: WPARAM) -> LRESULT {
     if notif == STN_CLICKED as u16 {
         match id {
             IDC_REPO => {
-                do_open_repo(hwnd);
+                open_target(hwnd, REPO_URL);
                 return LRESULT(0);
             }
             IDC_AUTHOR => {
-                do_open_author(hwnd);
+                open_target(hwnd, AUTHOR_URL);
                 return LRESULT(0);
             }
             _ => {}
@@ -44,20 +44,14 @@ unsafe fn on_command(hwnd: HWND, wp: WPARAM) -> LRESULT {
         x if x == tray::ID_TRAY_EXIT as u16 => {
             DestroyWindow(hwnd).ok();
         }
-        IDC_BROWSE_LOCAL => {
-            if browse_local(hwnd, true) {
-                pair_after_folder_choice(hwnd);
-            }
-        }
-        IDC_SETUP_PICK | IDC_SETUP_CHANGE => {
-            if browse_local(hwnd, true) {
-                refresh_setup_guide(hwnd);
-                pair_after_folder_choice(hwnd);
-            }
+        IDC_BROWSE_LOCAL if browse_local(hwnd, true) => pair_after_folder_choice(hwnd),
+        IDC_SETUP_PICK | IDC_SETUP_CHANGE if browse_local(hwnd, true) => {
+            refresh_setup_guide(hwnd);
+            pair_after_folder_choice(hwnd);
         }
         IDC_SETUP_QR => show_setup_qr(hwnd),
         IDC_UPDATE_LINK => do_update(hwnd),
-        IDC_GITHUB => do_open_repo(hwnd),
+        IDC_GITHUB => open_target(hwnd, REPO_URL),
         IDC_PAIR_DEVICE => do_pair_device(hwnd),
         IDC_DISCONNECT_DEVICE => do_disconnect_device(hwnd),
         IDC_PAUSE_SYNC => toggle_pause(hwnd),
@@ -117,10 +111,7 @@ unsafe fn do_disconnect_device(hwnd: HWND) {
         let _ = KillTimer(hwnd, IDT_SYNC_ANIM);
         let _ = st.app.send(crate::app::AppCommand::Disconnected);
         let msg = crate::config::disconnect_status_message(&customer);
-        logs::append(&msg);
-        let _ = st
-            .app
-            .send(crate::app::AppCommand::Activity(format!("! {msg}")));
+        notify_user(hwnd, &msg);
         st.config.watch_folder.clone()
     };
 
@@ -217,10 +208,7 @@ unsafe fn browse_local(hwnd: HWND, persist_after_select: bool) -> bool {
                 } else if let Err(err) = crate::config::save(&stmut(hwnd).config) {
                     notify_user_status(hwnd, &format!("Save error: {err}"));
                 } else {
-                    logs::append("Backup folder selected.");
-                    let _ = stmut(hwnd)
-                        .app
-                        .send(crate::app::AppCommand::Activity("! Backup folder selected.".into()));
+                    notify_user(hwnd, "Backup folder selected.");
                 }
             }
         }
@@ -238,14 +226,7 @@ unsafe fn do_open_local_folder(hwnd: HWND) {
         }
         return;
     }
-    let _ = windows::Win32::UI::Shell::ShellExecuteW(
-        Some(hwnd),
-        w!("open"),
-        &hstring(folder),
-        None,
-        None,
-        SW_SHOWNORMAL,
-    );
+    open_target(hwnd, folder);
 }
 
 /// Not paired: the guide fills the window above the footer. Hide the
@@ -377,7 +358,7 @@ unsafe fn do_pair_device(hwnd: HWND) {
         }
     }
     let st = stmut(hwnd);
-    st.app.send(crate::app::AppCommand::Connect).ok();
+    st.app.send(crate::app::AppCommand::PairingStarted).ok();
     let api_base = st.config.pair_api_base.clone();
     let watch_folder = st.config.watch_folder.clone();
     // XD name only while watch is still C:\XDSoftware\backups.
@@ -411,11 +392,10 @@ unsafe fn do_pair_device(hwnd: HWND) {
     logs::append(&format!("Pairing with control plane: {api_base}"));
 
     std::thread::spawn(move || {
-        let mut approval_received = false;
         let machine = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "Windows PC".to_string());
         let windows_user = std::env::var("USERNAME").unwrap_or_default();
         let version = env!("CARGO_PKG_VERSION");
-        let result = match crate::pairing::start_pairing_cancellable(
+        let result = crate::pairing::start_pairing_cancellable(
             &api_base,
             &machine,
             &windows_user,
@@ -426,108 +406,21 @@ unsafe fn do_pair_device(hwnd: HWND) {
             xd.as_ref().map(|detected| detected.customer.clone()),
             detected_folder,
             &cancel,
-        ) {
-            Ok(start) => {
-                unsafe {
-                    let started = Box::new(PairStarted {
-                        pair_id,
-                        code: start.code.clone(),
-                        approve_url: start.approve_url.clone(),
-                    });
-                    PostMessageW(
-                        HWND(raw as *mut _),
-                        WM_APP_PAIR_STARTED,
-                        WPARAM(0),
-                        LPARAM(Box::into_raw(started) as isize),
-                    )
-                    .ok();
-                }
-
-                let started = std::time::Instant::now();
-                let sleep_ms = start.poll_interval_ms.clamp(1000, 10_000);
-                let mut poll_error_logged = false;
-                loop {
-                    if cancel.load(Ordering::Relaxed) {
-                        break Err(String::new());
-                    }
-                    if started.elapsed() > std::time::Duration::from_secs(600) {
-                        break Err(format!(
-                            "Pairing timed out.\nCode: {}\nApprove URL: {}",
-                            start.code, start.approve_url
-                        ));
-                    }
-                    std::thread::sleep(std::time::Duration::from_millis(sleep_ms));
-                    if cancel.load(Ordering::Relaxed) {
-                        break Err(String::new());
-                    }
-                    match crate::pairing::poll_pairing_cancellable(
-                        &api_base,
-                        &start.poll_token,
-                        &cancel,
-                    ) {
-                        Ok(status) => {
-                            poll_error_logged = false;
-                            match crate::pairing::classify_poll_status(status) {
-                                crate::pairing::PairPollOutcome::Approved(approved) => {
-                                    approval_received = true;
-                                    break Ok(PairResult {
-                                        pair_id,
-                                        device_uuid: approved.device_uuid,
-                                        device_token: approved.device_token,
-                                        customer: approved.customer,
-                                    });
-                                }
-                                crate::pairing::PairPollOutcome::Failed {
-                                    message,
-                                    approval_received: got_approval,
-                                } => {
-                                    approval_received = got_approval;
-                                    break Err(message);
-                                }
-                                crate::pairing::PairPollOutcome::Pending => {}
-                            }
-                        }
-                        Err(err) if err.kind == crate::pairing::PairingErrorKind::Cancelled => {
-                            break Err(String::new());
-                        }
-                        Err(err) if err.is_transient() => {
-                            if !poll_error_logged {
-                                logs::append(&format!(
-                                    "Pair poll temporarily failed; retrying: {err}"
-                                ));
-                                poll_error_logged = true;
-                            }
-                        }
-                        Err(err) => break Err(err.to_string()),
-                    }
-                }
-            }
-            Err(err) if err.kind == crate::pairing::PairingErrorKind::Cancelled => {
-                Err(String::new())
-            }
-            Err(err) => Err(err.to_string()),
-        };
-
-        let (ok, payload): (usize, isize) = match result {
-            Ok(pair) => (1, Box::into_raw(Box::new(pair)) as isize),
-            Err(message) => (
+        )
+        .and_then(|start| {
+            post_boxed(
+                raw,
+                WM_APP_PAIR_STARTED,
                 0,
-                Box::into_raw(Box::new(PairError {
+                PairStarted {
                     pair_id,
-                    message,
-                    approval_received,
-                })) as isize,
-            ),
-        };
-        unsafe {
-            PostMessageW(
-                HWND(raw as *mut _),
-                WM_APP_PAIR_RESULT,
-                WPARAM(ok),
-                LPARAM(payload),
-            )
-            .ok();
-        }
+                    code: start.code.clone(),
+                    approve_url: start.approve_url.clone(),
+                },
+            );
+            crate::pairing::wait_for_approval(&api_base, &start, &cancel, || {})
+        });
+        post_boxed(raw, WM_APP_PAIR_RESULT, 0, PairResult { pair_id, result });
     });
 }
 
@@ -582,83 +475,37 @@ unsafe fn persist_settings(hwnd: HWND, notify_ok: bool) {
 }
 
 unsafe fn do_update(hwnd: HWND) {
-    let url = match stmut(hwnd).update_url.clone() {
-        Some(u) => u,
-        None => return,
+    let Some(update) = stmut(hwnd).update.clone() else {
+        return;
     };
     if msgbox_yn(
         hwnd,
         "A new version is available.\nDownload and install now? The app will restart.",
         "Update Available",
     ) {
-        start_update_install(hwnd, url);
+        notify_user(hwnd, "Downloading the update...");
+        start_update_install(hwnd, update);
     }
 }
 
-unsafe fn start_update_install(hwnd: HWND, url: String) {
-    let msg = Box::new("Update started.".to_string());
-    PostMessageW(
-        hwnd,
-        WM_APP_LOG,
-        WPARAM(0),
-        LPARAM(Box::into_raw(msg) as isize),
-    )
-    .ok();
+unsafe fn start_update_install(hwnd: HWND, update: crate::updater::UpdateInfo) {
     let _ = ShowWindow(GetDlgItem(hwnd, IDC_UPDATE_LINK as i32), SW_HIDE);
+    let app = stmut(hwnd).app.clone();
     let raw = hwnd.0 as isize;
     std::thread::spawn(move || {
-        let result = crate::updater::download_and_replace(&url, |pct| {
-            let m = Box::new(format!("Downloading: {pct}%"));
-            unsafe {
-                PostMessageW(
-                    HWND(raw as *mut _),
-                    WM_APP_LOG,
-                    WPARAM(0),
-                    LPARAM(Box::into_raw(m) as isize),
-                )
-                .ok();
-            }
-        });
-        // Success exits the process; a failure leaves this version running.
-        if let Err(error) = result {
-            crate::logs::append(&format!("Update install failed: {error}"));
+        // Success ends the process; a failure leaves this version running.
+        if let Err(error) = crate::updater::download_and_replace(&update) {
+            let message = format!("Update failed: {error}");
+            logs::append(&message);
+            let _ = app.send(crate::app::AppCommand::Activity(Activity::Info(message)));
+            // Show the link again, so the user can retry.
+            post_boxed(raw, WM_APP_UPDATE, 0, update);
         }
     });
 }
 
-unsafe fn do_open_repo(hwnd: HWND) {
-    let _ = windows::Win32::UI::Shell::ShellExecuteW(
-        Some(hwnd),
-        w!("open"),
-        &hstring(REPO_URL),
-        None,
-        None,
-        SW_SHOWNORMAL,
-    );
-}
-
-unsafe fn do_open_author(hwnd: HWND) {
-    let _ = windows::Win32::UI::Shell::ShellExecuteW(
-        Some(hwnd),
-        w!("open"),
-        &hstring(AUTHOR_URL),
-        None,
-        None,
-        SW_SHOWNORMAL,
-    );
-}
-
 unsafe fn do_open_logs(hwnd: HWND) {
-    let dir = logs::ensure_logs_dir();
-    let dir_w = hstring(&dir.to_string_lossy());
-    let _ = windows::Win32::UI::Shell::ShellExecuteW(
-        Some(hwnd),
-        w!("open"),
-        &dir_w,
-        None,
-        None,
-        SW_SHOWNORMAL,
-    );
+    open_target(hwnd, &logs::ensure_logs_dir().to_string_lossy());
 }
 
 fn client_inner_w(hwnd: HWND) -> i32 {

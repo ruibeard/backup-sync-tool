@@ -208,7 +208,9 @@ fn signed_urls(parsed: &serde_json::Value, expected: usize) -> Result<Vec<String
 
 fn map_ureq(err: ureq::Error) -> ApiError {
     match err {
-        ureq::Error::Status(401 | 403, resp) => {
+        // Only 401 means the token is not valid any more. A 403 can come from
+        // a firewall or a proxy: keep the pairing and try again.
+        ureq::Error::Status(401, resp) => {
             let body = resp.into_string().unwrap_or_default();
             ApiError::Auth(format!("HTTP auth failure: {body}"))
         }
@@ -221,10 +223,9 @@ fn map_ureq(err: ureq::Error) -> ApiError {
 }
 
 fn read_json(resp: ureq::Response) -> Result<serde_json::Value, ApiError> {
-    let body = resp
-        .into_string()
-        .map_err(|e| ApiError::Other(format!("body: {e}")))?;
-    serde_json::from_str(&body).map_err(|e| ApiError::Other(format!("json: {e}")))
+    // Not `into_string`: it stops at 10 MB, about 60,000 files.
+    let body = std::io::BufReader::new(resp.into_reader());
+    serde_json::from_reader(body).map_err(|e| ApiError::Other(format!("json: {e}")))
 }
 
 #[cfg(test)]
@@ -240,6 +241,20 @@ mod tests {
         assert_eq!(files[0].path, "a/b.txt");
         assert_eq!(files[0].size, 3);
         assert!(parse_files(&json!({})).is_err());
+    }
+
+    #[test]
+    fn only_401_ends_the_pairing() {
+        let status = |code| map_ureq(ureq::Error::Status(code, ureq::Response::new(code, "x", "").unwrap()));
+        assert!(matches!(status(401), ApiError::Auth(_)));
+        assert!(matches!(status(403), ApiError::Other(_)));
+    }
+
+    #[test]
+    fn long_file_lists_are_read_whole() {
+        let body = format!(r#"{{"files":[],"pad":"{}"}}"#, "x".repeat(11 * 1024 * 1024));
+        let resp = ureq::Response::new(200, "OK", &body).unwrap();
+        assert!(read_json(resp).is_ok());
     }
 
     #[test]

@@ -1,20 +1,20 @@
 //! Headless sync host for the macOS menubar / daemon (file sync engine).
 
 use crate::app::{
-    AppCommand, AppController, AppHandle, AppSnapshot, ConnectionState, PairingState, WorkState,
+    Activity, AppCommand, AppController, AppHandle, AppSnapshot, ConnectionState, EngineState,
+    EngineStatus,
 };
 use crate::config::{self, Config};
 use crate::logs;
 use crate::pairing::{self, ApprovedPairing};
 use crate::sync::SyncEngine;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
 pub struct SyncHost {
     pub config: Config,
     engine: Option<SyncEngine>,
-    reconnect_required: Arc<AtomicBool>,
     app: AppHandle,
 }
 
@@ -30,14 +30,8 @@ impl SyncHost {
             } else {
                 ConnectionState::Disconnected
             },
-            pairing: PairingState::Idle,
-            work: WorkState::Idle,
             watch_folder: (!config.watch_folder.trim().is_empty())
                 .then(|| PathBuf::from(&config.watch_folder)),
-            pair_api_base: config.pair_api_base.clone(),
-            start_at_login: config.start_with_windows,
-            auto_update: config.auto_update,
-            folder_label: config.customer.clone(),
             ..AppSnapshot::default()
         };
         let (app, events) = AppController::start(initial);
@@ -45,21 +39,17 @@ impl SyncHost {
         Self {
             config,
             engine: None,
-            reconnect_required: Arc::new(AtomicBool::new(false)),
             app,
         }
     }
 
-    pub fn app_snapshot(&self) -> AppSnapshot {
+    pub fn app_snapshot(&self) -> Arc<AppSnapshot> {
         self.app.snapshot()
     }
 
-    pub fn cancel_pairing(&self) {
-        let _ = self.app.send(AppCommand::CancelPairing);
-    }
-
-    pub fn pairing_failed(&self, message: String, retryable: bool) {
-        let _ = self.app.send(AppCommand::PairFailed { message, retryable });
+    /// Pairing was cancelled or failed.
+    pub fn pairing_ended(&self) {
+        let _ = self.app.send(AppCommand::PairingEnded);
     }
 
     pub fn is_paired(&self) -> bool {
@@ -71,7 +61,7 @@ impl SyncHost {
     }
 
     pub fn auth_failed(&self) -> bool {
-        self.reconnect_required.load(Ordering::Relaxed)
+        self.app.snapshot().connection == ConnectionState::ReconnectRequired
     }
 
     pub fn engine_running(&self) -> bool {
@@ -98,12 +88,9 @@ impl SyncHost {
 
     pub fn set_pair_api_base(&mut self, raw: &str) -> Result<(), String> {
         let normalized = config::normalize_pair_api_base(raw)?;
-        self.config.pair_api_base = normalized.clone();
+        self.config.pair_api_base = normalized;
         config::save(&self.config).map_err(|error| format!("save config: {error}"))?;
-        let _ = self
-            .app
-            .send(AppCommand::SetPairApiBase(normalized.clone()));
-        logs::append(&format!("Control plane URL set: {normalized}"));
+        logs::append(&format!("Control plane URL set: {}", self.config.pair_api_base));
         Ok(())
     }
 
@@ -119,11 +106,10 @@ impl SyncHost {
         self.stop_sync();
         let previous = self.config.customer.clone();
         config::clear_pairing(&mut self.config)?;
-        self.reconnect_required.store(false, Ordering::Relaxed);
         let _ = self.app.send(AppCommand::Disconnected);
         let msg = config::disconnect_status_message(&previous);
         logs::append(&msg);
-        let _ = self.app.send(AppCommand::Activity(format!("! {msg}")));
+        let _ = self.app.send(AppCommand::Activity(Activity::Info(msg)));
         self.app.flush();
         Ok(previous)
     }
@@ -164,21 +150,21 @@ impl SyncHost {
         }
         let _ = self.app.send(AppCommand::EngineStarting);
         if !config::watch_folder_is_valid(&self.config.watch_folder) {
-            let error = "Sync not started: choose a valid watch folder.".to_string();
-            let _ = self.app.send(AppCommand::EngineFailed(error.clone()));
-            return Err(error);
+            let _ = self.app.send(AppCommand::EngineStatus(EngineStatus {
+                state: EngineState::MissingFolder,
+                ..EngineStatus::default()
+            }));
+            return Err("Sync not started: choose a valid watch folder.".into());
         }
         if !config::is_paired(&self.config) {
-            let error = "Sync not started: pair this computer again.".to_string();
-            let _ = self.app.send(AppCommand::EngineFailed(error.clone()));
-            return Err(error);
+            let _ = self.app.send(AppCommand::EngineFailed);
+            return Err("Sync not started: pair this computer again.".into());
         }
 
         let engine = SyncEngine::start(self.config.clone(), self.app.commands.clone())
-            .inspect_err(|error| {
-                let _ = self.app.send(AppCommand::EngineFailed(error.clone()));
+            .inspect_err(|_| {
+                let _ = self.app.send(AppCommand::EngineFailed);
             })?;
-        self.reconnect_required.store(false, Ordering::Relaxed);
         self.engine = Some(engine);
         logs::append(&format!(
             "File sync started: customer={}",
@@ -195,7 +181,6 @@ impl SyncHost {
         if !config::watch_folder_is_valid(&self.config.watch_folder) {
             return Err("Set a valid watch folder before pairing.".into());
         }
-        let api_base = self.config.pair_api_base.clone();
         let machine_name = host_machine_name();
         let user_name = host_user_name();
         let backup_path = self.config.watch_folder.clone();
@@ -204,9 +189,9 @@ impl SyncHost {
             "Pair start: machine={machine_name} user={user_name} backup={backup_path} suggested={}",
             suggested_customer.as_deref().unwrap_or("none")
         ));
-        let _ = self.app.send(AppCommand::Connect);
-        let result = pairing::start_pairing_cancellable(
-            &api_base,
+        let _ = self.app.send(AppCommand::PairingStarted);
+        pairing::start_pairing_cancellable(
+            &self.config.pair_api_base,
             &machine_name,
             &user_name,
             env!("CARGO_PKG_VERSION"),
@@ -217,29 +202,12 @@ impl SyncHost {
             suggested_customer,
             cancel,
         )
-        .map_err(|error| error.to_string());
-        match &result {
-            Ok(start) => {
-                let _ = self.app.send(AppCommand::PairStarted {
-                    code: start.code.clone(),
-                    approve_url: start.approve_url.clone(),
-                    api_base,
-                });
-            }
-            Err(message) => {
-                logs::append(&format!("Pair start failed: {message}"));
-                let _ = self.app.send(AppCommand::PairFailed {
-                    message: message.clone(),
-                    retryable: true,
-                });
-            }
-        }
-        result
+        .map_err(|error| error.to_string())
     }
 
     /// Persist the approval and start the in-process sync engine.
     pub fn pair_apply_and_sync(&mut self, approved: ApprovedPairing) -> Result<(), String> {
-        let _ = self.app.send(AppCommand::PairApproved);
+        let _ = self.app.send(AppCommand::PairingEnded);
         self.stop_sync();
         self.apply_pair_approval(approved)?;
         self.restart_sync()?;
@@ -255,7 +223,6 @@ impl SyncHost {
         candidate = config::save_pairing_candidate(candidate, &approved.device_token)?;
         self.config = candidate;
         self.engine = None;
-        self.reconnect_required.store(false, Ordering::Relaxed);
         Ok(())
     }
 }

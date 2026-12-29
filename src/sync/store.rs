@@ -70,7 +70,7 @@ impl FileStore {
                 .timeout_read(Duration::from_secs(60))
                 .timeout_write(Duration::from_secs(60))
                 // Keep one warm connection per transfer worker.
-                .max_idle_connections_per_host(16)
+                .max_idle_connections_per_host(48)
                 .build(),
             moved: Arc::new(AtomicU64::new(0)),
             sent: Arc::new(AtomicU64::new(0)),
@@ -83,9 +83,7 @@ impl FileStore {
     /// A handle that also counts the bytes of `rel`, for its progress row.
     pub fn for_file(&self, rel: &str, size: u64) -> Self {
         let counter = Arc::new(AtomicU64::new(0));
-        self.files
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
+        super::lock(&self.files)
             .insert(rel.to_string(), (Arc::clone(&counter), size));
         Self {
             file: Some(counter),
@@ -95,17 +93,13 @@ impl FileStore {
 
     /// `rel` stopped moving.
     pub fn file_ended(&self, rel: &str) {
-        self.files
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
+        super::lock(&self.files)
             .remove(rel);
     }
 
     /// Percent of each file moving now. Stays at 99 until the store confirms.
     pub fn file_progress(&self) -> HashMap<String, u8> {
-        self.files
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
+        super::lock(&self.files)
             .iter()
             .map(|(rel, (moved, size))| {
                 let pct = moved.load(Ordering::Relaxed).saturating_mul(100) / (*size).max(1);

@@ -14,7 +14,7 @@ unsafe fn update_bridge_display(hwnd: HWND) {
     let is_checking = st.sync_status_state == UiSyncState::Checking as usize;
     let is_syncing = st.sync_status_state == UiSyncState::Syncing as usize;
 
-    let folder_missing = st.app.snapshot().folder_state == "missing_folder";
+    let folder_missing = st.app.snapshot().folder_missing;
     st.bridge_conn_ok = paired && st.connected && !auth_fail;
     // The name sits above; this line says how the link is (as on macOS).
     st.bridge_conn_label = if !paired {
@@ -331,14 +331,29 @@ unsafe fn msgbox_yn(hwnd: HWND, text: &str, title: &str) -> bool {
 /// Non-blocking notice: writes to `logs/` and Recent Activity (does not freeze the UI).
 unsafe fn notify_user(hwnd: HWND, message: &str) {
     logs::append(message);
-    let s = Box::new(format!("! {message}"));
-    PostMessageW(
-        hwnd,
-        WM_APP_LOG,
-        WPARAM(0),
-        LPARAM(Box::into_raw(s) as isize),
-    )
-    .ok();
+    let _ = stmut(hwnd)
+        .app
+        .send(crate::app::AppCommand::Activity(Activity::Info(message.into())));
+}
+
+/// Send a value from another thread to the window; the handler unboxes it.
+fn post_boxed<T>(hwnd: isize, message: u32, flag: usize, value: T) {
+    let value = Box::into_raw(Box::new(value));
+    unsafe {
+        PostMessageW(HWND(hwnd as *mut _), message, WPARAM(flag), LPARAM(value as isize)).ok();
+    }
+}
+
+/// Open a web page, a file or a folder with its default program.
+unsafe fn open_target(hwnd: HWND, target: &str) {
+    let _ = windows::Win32::UI::Shell::ShellExecuteW(
+        Some(hwnd),
+        w!("open"),
+        &hstring(target),
+        None,
+        None,
+        SW_SHOWNORMAL,
+    );
 }
 
 unsafe fn notify_user_status(hwnd: HWND, message: &str) {

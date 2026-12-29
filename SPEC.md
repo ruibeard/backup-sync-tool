@@ -108,7 +108,7 @@ The desktop is paired when config has non-empty `device_token_enc`, `device_uuid
 | --- | --- | --- |
 | Config | `%LOCALAPPDATA%\BackupSyncTool\backupsynctool.json` (migrates old exe-adjacent file once) | `~/Library/Application Support/BackupSyncTool/backupsynctool.json` |
 | Local sync DB | `%LOCALAPPDATA%\BackupSyncTool\sync\` | `~/Library/Application Support/BackupSyncTool/sync/` |
-| Logs (always on) | `%LOCALAPPDATA%\BackupSyncTool\logs\` | `~/Library/Application Support/BackupSyncTool/logs/` |
+| Logs (always on, 30 days) | `%LOCALAPPDATA%\BackupSyncTool\logs\` | `~/Library/Application Support/BackupSyncTool/logs/` |
 | 24 h activity | `%LOCALAPPDATA%\BackupSyncTool\activity.log` | `~/Library/Application Support/BackupSyncTool/activity.log` |
 
 - Nothing is written beside the executable.
@@ -141,7 +141,7 @@ Disconnecting from the desktop confirms with the user, stops the sync engine, at
 
 ## Sync protocol & performance
 
-Authenticated with `Authorization: Bearer <device_token>` (`throttle:sync`, 600 req/min per device — not per IP, for Cloudflare Tunnel). Revoked/invalid tokens receive `401`/`403` and show a visible reconnect/error state; offline/network errors retry without clearing credentials.
+Authenticated with `Authorization: Bearer <device_token>` (`throttle:sync`, 600 req/min per device — not per IP, for Cloudflare Tunnel). Only `401` means the pairing ended (visible reconnect state); every other error, `403` included, is shown and retried without clearing credentials.
 
 | Endpoint | Contract |
 | --- | --- |
@@ -152,9 +152,9 @@ Authenticated with `Authorization: Bearer <device_token>` (`throttle:sync`, 600 
 
 Engine behavior:
 1. Starts on launch (if paired and not paused), after pair approval, and after saving a watch folder.
-2. FS watcher wakes the loop immediately (0.5 s settle); idle remote poll every 4 s; quiet rounds stop after `GET /api/sync/files`.
-3. Batches ≤200 files / 256 MB. Parallel workers: **32** for small files, for big files (≥`BIG_FILE_BYTES`) **8** downloads (ranged parallel GET) and **2** uploads; the activity list shows the percent of each moving file and keeps those rows on top; **4** streaming MD5 hash workers.
-4. Downloads stream to `.{name}.bst-tmp`, verify size + MD5, then atomically rename; files modified mid-transfer retry next round.
+2. FS watcher wakes the loop immediately (0.5 s settle); idle remote poll every 4 s in sync folders and 60 s in backup folders (slower when the listing itself is slow, 120 s at most); quiet rounds stop after `GET /api/sync/files`.
+3. Batches ≤200 files / 256 MB. Parallel workers: **32** for small files, for big files (≥`BIG_FILE_BYTES`) **2** (each download uses ranged parallel GET); the activity list shows the percent of each moving file and keeps those rows on top; **4** streaming MD5 hash workers.
+4. Downloads stream to `.{name}.bst-tmp`, verify size + MD5, then atomically rename; files modified mid-transfer retry next round. A folder that can't be read is shown and skipped, and nothing in it counts as deleted.
 
 ---
 
@@ -180,7 +180,7 @@ Engine behavior:
   - **Finder icons** (macOS only; Explorer shows only the first ~15 overlay handlers, so Windows has none): the Finder Sync extension `FinderIcons.appex` marks items in the watch folder as synced (green) or waiting (blue); skipped items get no mark. The engine writes what is not synced to `finder/status.json` in the app support folder, the only file the sandboxed extension may read outside the watch folder. An item changed or added after the last check shows as waiting, so the marks stay true while the app is closed. macOS keeps the extension off until the user allows it: **Advanced → Finder Icons…** opens that settings page.
 - **Auto-start & Auto-update**:
   - `start_with_windows` defaults to `true` and is synced to the OS on launch and on toggle (Windows: `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\BackupSyncTool` with `--background`; macOS: `~/Library/LaunchAgents/cam.rui.backupsynctool.plist` with `--background`).
-  - `auto_update` defaults to `true`: checks GitHub latest release on launch, downloads and replaces the desktop bundle automatically when enabled, or shows the **Update** button when disabled.
+  - `auto_update` defaults to `true`: checks GitHub latest release on launch, downloads and replaces the desktop bundle automatically when enabled, or shows the **Update** button when disabled. The download must match the SHA-256 GitHub publishes for it; macOS also checks the bundle's signing team.
   - Routine notices go to activity + `logs/` (never blocking MessageBoxes for routine notices; confirmation dialogs only for destructive/restart actions like Disconnect or Update).
 
 ---
