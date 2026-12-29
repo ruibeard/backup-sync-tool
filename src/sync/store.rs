@@ -27,7 +27,11 @@ pub const MAX_FILE_BYTES: u64 = 5 * 1024 * 1024 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct FileStore {
+    /// Reuses connections, which lose their read timeout in ureq: every
+    /// request sets its own `time_limit`.
     agent: Agent,
+    /// Big uploads: a new connection each, so the read timeout holds.
+    big_agent: Agent,
     /// Bytes received so far, across all workers (for speed and progress).
     moved: Arc<AtomicU64>,
     /// Bytes sent so far, across all workers.
@@ -62,15 +66,25 @@ impl<R: Read> Read for Counting<R> {
     }
 }
 
+/// How long one request may take: a lost reply ends, a slow line (4 KB/s for
+/// each file) still finishes.
+fn time_limit(bytes: u64) -> Duration {
+    Duration::from_secs(120 + bytes / 4096)
+}
+
 impl FileStore {
     pub fn new() -> Self {
         Self {
             agent: ureq::AgentBuilder::new()
                 .timeout_connect(Duration::from_secs(8))
-                .timeout_read(Duration::from_secs(60))
-                .timeout_write(Duration::from_secs(60))
                 // Keep one warm connection per transfer worker.
                 .max_idle_connections_per_host(48)
+                .build(),
+            big_agent: ureq::AgentBuilder::new()
+                .timeout_connect(Duration::from_secs(8))
+                .timeout_read(Duration::from_secs(60))
+                .timeout_write(Duration::from_secs(60))
+                .max_idle_connections(0)
                 .build(),
             moved: Arc::new(AtomicU64::new(0)),
             sent: Arc::new(AtomicU64::new(0)),
@@ -160,9 +174,12 @@ impl FileStore {
         if len > MAX_FILE_BYTES {
             return Err(format!("{} is larger than 5 GiB", path.display()));
         }
-        let resp = self
-            .agent
-            .put(url)
+        let request = if len < RANGED_MIN_BYTES {
+            self.agent.put(url).timeout(time_limit(len))
+        } else {
+            self.big_agent.put(url)
+        };
+        let resp = request
             .set("Content-Type", "application/octet-stream")
             .set("Content-Length", &len.to_string())
             // `take` keeps the body at the declared length if the file grows.
@@ -177,7 +194,7 @@ impl FileStore {
 
     /// Delete one object. A missing object counts as deleted.
     pub fn delete(&self, url: &str) -> Result<(), String> {
-        match self.agent.delete(url).call() {
+        match self.agent.delete(url).timeout(time_limit(0)).call() {
             Ok(_) | Err(ureq::Error::Status(404, _)) => Ok(()),
             Err(e) => Err(map_ureq_err("file DELETE", e)),
         }
@@ -197,6 +214,7 @@ impl FileStore {
         let resp = self
             .agent
             .get(url)
+            .timeout(time_limit(size))
             .call()
             .map_err(|e| map_ureq_err("file GET", e))?;
         let result = stream_to_file(self.counting(resp.into_reader()), dest_tmp, size, md5_hex);
@@ -277,6 +295,7 @@ impl FileStore {
         let resp = self
             .agent
             .get(url)
+            .timeout(time_limit(end - start))
             .set("Range", &format!("bytes={start}-{end}"))
             .call()
             .map_err(|e| map_ureq_err("file GET range", e))?;

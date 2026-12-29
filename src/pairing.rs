@@ -358,8 +358,7 @@ fn pairing_agent() -> ureq::Agent {
     // bound cancellation latency while retaining the required blocking stack.
     ureq::AgentBuilder::new()
         .timeout_connect(Duration::from_secs(8))
-        .timeout_read(Duration::from_secs(10))
-        .timeout_write(Duration::from_secs(10))
+        .timeout(Duration::from_secs(20))
         .build()
 }
 

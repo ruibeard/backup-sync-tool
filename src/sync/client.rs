@@ -79,22 +79,22 @@ pub struct SyncApiClient {
     slow_agent: ureq::Agent,
 }
 
+/// `limit` covers a whole request. ureq forgets `timeout_read` on a reused
+/// connection, so without a limit one lost reply stops the sync for good.
+fn agent(limit: Duration) -> ureq::Agent {
+    ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_secs(8))
+        .timeout(limit)
+        .build()
+}
+
 impl SyncApiClient {
     pub fn new(pair_api_base: &str, device_token: &str) -> Self {
         Self {
             base: pair_api_base.trim_end_matches('/').to_string(),
             token: device_token.to_string(),
-            agent: ureq::AgentBuilder::new()
-                .timeout_connect(Duration::from_secs(8))
-                .timeout_read(Duration::from_secs(30))
-                .timeout_write(Duration::from_secs(30))
-                .max_idle_connections_per_host(4)
-                .build(),
-            slow_agent: ureq::AgentBuilder::new()
-                .timeout_connect(Duration::from_secs(8))
-                .timeout_read(Duration::from_secs(600))
-                .timeout_write(Duration::from_secs(30))
-                .build(),
+            agent: agent(Duration::from_secs(300)),
+            slow_agent: agent(Duration::from_secs(900)),
         }
     }
 
@@ -248,6 +248,32 @@ mod tests {
         let status = |code| map_ureq(ureq::Error::Status(code, ureq::Response::new(code, "x", "").unwrap()));
         assert!(matches!(status(401), ApiError::Auth(_)));
         assert!(matches!(status(403), ApiError::Other(_)));
+    }
+
+    #[test]
+    fn a_lost_reply_on_a_reused_connection_times_out() {
+        use std::io::{BufRead, BufReader, Write};
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", server.local_addr().unwrap());
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let (mut socket, _) = server.accept().unwrap();
+            let mut lines = BufReader::new(socket.try_clone().unwrap()).lines();
+            while !lines.next().unwrap().unwrap().is_empty() {}
+            socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok").unwrap();
+            // The second request on this connection never gets a reply.
+            while lines.next().is_some_and(|line| line.is_ok_and(|line| !line.is_empty())) {}
+            tx.send("second request").unwrap();
+            std::thread::sleep(Duration::from_secs(20));
+        });
+        let (done, result) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let agent = agent(Duration::from_secs(1));
+            assert_eq!(agent.get(&url).call().unwrap().into_string().unwrap(), "ok");
+            done.send(agent.get(&url).call().is_err()).unwrap();
+        });
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5)), Ok("second request"));
+        assert_eq!(result.recv_timeout(Duration::from_secs(5)), Ok(true));
     }
 
     #[test]
