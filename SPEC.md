@@ -47,7 +47,7 @@ Branches: active development in `backup-sync-tool` happens on `main` (`old-main`
 
 - Object key layout: `{bucket}/{customer}/{relative/path}` (forward slashes, no leading slash, no `..`), e.g. `box.rui.cam/ruis-macbook-pro-10/Invoices/2026/inv-001.pdf`.
 - Single-part PUT carries the whole file (max 5 GiB; bigger files are skipped with a log line). Single-part ETag is the file's MD5.
-- Ignored paths: our temp files (`*.bst-tmp`), OS junk (`.DS_Store`, `.localized`, `.Spotlight-V100`, `.Trashes`, `.fseventsd`, `.TemporaryItems`, `Icon\r`, `Thumbs.db`, `desktop.ini`, `$RECYCLE.BIN`, `._*`, `~$*`), and patterns from `.bstignore` in the watch folder root.
+- Ignored paths: our temp files (`*.bst-tmp`), OS junk (`.DS_Store`, `.localized`, `.Spotlight-V100`, `.Trashes`, `.fseventsd`, `.TemporaryItems`, `Icon\r`, `Thumbs.db`, `desktop.ini`, `$RECYCLE.BIN`, `._*`, `~$*`), unfinished XD backup zips (`DotNetZip-*.tmp`), and patterns from `.bstignore` in the watch folder root.
 
 ### Local state & three-way compare
 

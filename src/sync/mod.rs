@@ -51,11 +51,13 @@ const IGNORED_NAMES: &[&str] = &[
     "$RECYCLE.BIN",
 ];
 
-/// True for our temp files and OS junk. Scan, watcher and pull all skip them.
+/// True for our temp files, OS junk and the half-written zip that XD Software
+/// renames to `backup-….zip` when it is complete. Scan, watcher and pull all skip them.
 fn is_ignored(name: &str) -> bool {
     name.ends_with(TEMP_SUFFIX)
         || name.starts_with("._")
         || name.starts_with("~$")
+        || (name.starts_with("DotNetZip-") && name.ends_with(".tmp"))
         || IGNORED_NAMES.iter().any(|n| n.eq_ignore_ascii_case(name))
 }
 
@@ -2100,12 +2102,14 @@ mod tests {
         fs::write(root.join(".DS_Store"), b"x").unwrap();
         fs::write(root.join("._a.txt"), b"x").unwrap();
         fs::write(root.join("~$report.docx"), b"x").unwrap();
+        fs::write(root.join("DotNetZip-0k0b4th5.tmp"), b"x").unwrap();
         fs::create_dir_all(root.join(".Trashes")).unwrap();
         fs::write(root.join(".Trashes/b.txt"), b"x").unwrap();
         let files = scan_files(&root).unwrap().files;
         assert_eq!(files.keys().collect::<Vec<_>>(), vec!["a.txt"]);
         assert!(is_ignored_path("docs/.DS_Store"));
         assert!(!is_ignored_path("docs/a.txt"));
+        assert!(!is_ignored_path("docs/DotNetZip-notes.zip"));
         let _ = fs::remove_dir_all(root);
     }
 
