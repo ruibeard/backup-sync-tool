@@ -116,7 +116,6 @@ unsafe extern "system" fn wnd_proc(
             }
             let text_clr = match id {
                 IDC_REPO | IDC_AUTHOR => C_BLUE,
-                IDC_ACTIVITY_HDR => 0x00888888,
                 _ => C_LABEL,
             };
             SetTextColor(hdc, COLORREF(text_clr));
@@ -230,7 +229,6 @@ unsafe extern "system" fn wnd_proc(
                 let _ = DeleteObject((*st).br_win);
                 let _ = DeleteObject((*st).br_input);
                 let _ = DeleteObject((*st).hfont);
-                let _ = DeleteObject((*st).hfont_hdr);
                 let _ = DeleteObject((*st).hfont_b);
                 let _ = DeleteObject((*st).hfont_small);
                 let _ = DeleteObject((*st).hfont_activity);

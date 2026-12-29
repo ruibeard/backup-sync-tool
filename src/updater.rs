@@ -375,13 +375,14 @@ fn set_executable(path: &Path) -> Result<(), String> {
     std::fs::set_permissions(path, perms).map_err(|e| e.to_string())
 }
 
+/// Releases up to 2026.1.18 were numbered by year; every later number is newer.
 fn is_newer(candidate: &str, current: &str) -> bool {
     fn parse(v: &str) -> (u32, u32, u32) {
         let mut parts = v.trim_start_matches('v').splitn(3, '.');
         let major = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
         let minor = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
         let patch = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
-        (major, minor, patch)
+        (if major >= 2026 { 0 } else { major }, minor, patch)
     }
     parse(candidate) > parse(current)
 }
@@ -406,18 +407,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn is_newer_year_semver() {
-        assert!(is_newer("2026.0.4", "2026.0.3"));
-        assert!(!is_newer("2026.0.3", "2026.0.4"));
-        assert!(!is_newer("2026.0.4", "2026.0.4"));
-        assert!(is_newer("2026.1.0", "2026.0.99"));
-        assert!(is_newer("v2026.0.4", "2026.0.3"));
+    fn is_newer_compares_numbers() {
+        assert!(is_newer("2.0.10", "2.0.9"));
+        assert!(!is_newer("2.0.9", "2.0.10"));
+        assert!(!is_newer("2.0.0", "2.0.0"));
+        assert!(is_newer("v2.1.0", "2.0.99"));
     }
 
     #[test]
-    fn is_newer_old_scheme_to_year_scheme() {
-        assert!(is_newer("2026.0.1", "0.3.0"));
-        assert!(!is_newer("0.9.0", "2026.0.1"));
+    fn year_numbers_are_older() {
+        assert!(is_newer("2.0.0", "2026.1.18"));
+        assert!(!is_newer("2026.1.18", "2.0.0"));
     }
 
     fn asset(name: &str) -> GhAsset {
@@ -458,12 +458,12 @@ mod tests {
     #[test]
     #[ignore = "hits GitHub API"]
     fn check_detects_update_when_behind() {
-        match check("2026.0.0") {
+        match check("1.0.0") {
             CheckResult::UpdateAvailable(info) => {
                 assert!(!info.url.is_empty());
-                assert!(is_newer(&info.version, "2026.0.0"));
+                assert!(is_newer(&info.version, "1.0.0"));
             }
-            CheckResult::UpToDate => panic!("expected update from 2026.0.0"),
+            CheckResult::UpToDate => panic!("expected update from 1.0.0"),
             CheckResult::Error(e) => panic!("GitHub API error: {e}"),
         }
     }

@@ -22,7 +22,6 @@
 //   18px semibold — bridge mid checkmark (icon-like)
 const FONT_BODY_PX: i32 = 14;
 const FONT_CAPTION_PX: i32 = 13;
-const FONT_SECTION_PX: i32 = 12;
 const FONT_EMPHASIS_PX: i32 = 15;
 const FONT_BTN_PX: i32 = 14;
 const FONT_BTN_SM_PX: i32 = 14;
@@ -292,8 +291,8 @@ const IDC_REPO: u16 = 120;
 const IDC_UPDATE_LINK: u16 = 122;
 const IDC_GITHUB: u16 = 211;
 const IDC_AUTHOR: u16 = 212;
-const IDC_ACTIVITY_HDR: u16 = 215;
 const IDC_PAIR_DEVICE: u16 = 217;
+const IDC_DISCONNECT_DEVICE: u16 = 224;
 const IDC_PAUSE_SYNC: u16 = 225;
 // Setup guide buttons (see `crate::setup_guide`).
 const IDC_SETUP_QR: u16 = 226;
@@ -341,7 +340,6 @@ const GAP: i32 = 14;
 const SECT: i32 = 22;
 const INP_H: i32 = 30; // input height
 const BTN_H: i32 = 32; // bottom-bar primary button height
-const HDR_H: i32 = 22; // section heading height
 const LBL_H: i32 = 20; // label text height
 const ACTION_BTN_W: i32 = 94; // Open / Choose / Connect / Reconnect / footer buttons
 const ACTION_BTN_H: i32 = INP_H;
@@ -355,7 +353,7 @@ const BRIDGE_ICO_TILE: i32 = 52;
 const BRIDGE_BTN_H: i32 = 30;
 const BRIDGE_HEADER_H: i32 = BRIDGE_ICO_TILE + 5 + BRIDGE_NAME_H + 2 + BRIDGE_PATH_H;
 const BRIDGE_BROWSE_BTN_W: i32 = 82;
-const BRIDGE_PAIR_BTN_W: i32 = 150;
+const BRIDGE_SERVER_BTN_W: i32 = 94; // Reconnect, Disconnect
 const BRIDGE_DIVIDER_VPAD: i32 = 12;
 const BRIDGE_NAME_H: i32 = 20;
 const BRIDGE_CONN_LABEL_H: i32 = 18;
@@ -433,7 +431,7 @@ fn bridge_layout_at(top: i32, inner_w: i32) -> BridgeLayout {
         divider_y,
         btn_y,
         browse_btn_x: left_node_x + (node_w - BRIDGE_BROWSE_BTN_W) / 2,
-        pair_btn_x: right_node_x + (node_w - BRIDGE_PAIR_BTN_W) / 2,
+        pair_btn_x: right_node_x + (node_w - BRIDGE_SERVER_BTN_W * 2 - PAD) / 2,
         left_tile,
         right_tile,
         left_ico,
@@ -558,7 +556,6 @@ struct WndState {
     inner_w: i32,
     activity_list_rect: RECT,
     hfont: HFONT,
-    hfont_hdr: HFONT,
     hfont_b: HFONT,
     hfont_small: HFONT,
     hfont_activity: HFONT,

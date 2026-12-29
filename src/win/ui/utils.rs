@@ -56,7 +56,7 @@ unsafe fn update_bridge_display(hwnd: HWND) {
     if want_band != has_band {
         layout_main(hwnd);
     } else {
-        show_reconnect_button(hwnd);
+        show_server_buttons(hwnd);
     }
 }
 
@@ -83,16 +83,14 @@ unsafe fn start_connection_check(hwnd: HWND) {
     .ok();
 }
 
-/// "Reconnect Server" shows only while the link is down. Not paired: the setup
-/// guide has its own buttons.
-unsafe fn show_reconnect_button(hwnd: HWND) {
-    let button = GetDlgItem(hwnd, IDC_PAIR_DEVICE as i32);
-    if button.0.is_null() {
-        return;
-    }
+/// Not paired, the setup guide has its own buttons; while pairing, the QR
+/// window has them.
+unsafe fn show_server_buttons(hwnd: HWND) {
     let st = stmut(hwnd);
-    let show = st.pair_cancel.is_none() && !setup_guide_on(st) && !st.bridge_conn_ok && !st.connecting;
-    let _ = ShowWindow(button, if show { SW_SHOW } else { SW_HIDE });
+    let show = st.pair_cancel.is_none() && !setup_guide_on(st);
+    for id in [IDC_PAIR_DEVICE, IDC_DISCONNECT_DEVICE] {
+        let _ = ShowWindow(GetDlgItem(hwnd, id as i32), if show { SW_SHOW } else { SW_HIDE });
+    }
 }
 
 /// Whether the mouse is on the folder icon, path or size.
@@ -111,7 +109,7 @@ unsafe fn over_folder(hwnd: HWND) -> bool {
 }
 
 unsafe fn update_pair_button_enabled(hwnd: HWND) {
-    show_reconnect_button(hwnd);
+    show_server_buttons(hwnd);
     refresh_setup_guide(hwnd);
 }
 

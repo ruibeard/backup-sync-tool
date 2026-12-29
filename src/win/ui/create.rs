@@ -4,7 +4,6 @@ unsafe fn on_create(hwnd: HWND) {
 
     // Readable pixel-height scale (see FONT_* constants in common.rs)
     let hfont = mkfont_px("Segoe UI", FONT_BODY_PX, FW_NORMAL.0 as i32);
-    let hfont_hdr = mkfont_px("Segoe UI", FONT_SECTION_PX, FW_BOLD.0 as i32);
     let hfont_b = mkfont_px("Segoe UI", FONT_EMPHASIS_PX, FW_SEMIBOLD.0 as i32);
     let hfont_small = mkfont_px("Segoe UI", FONT_CAPTION_PX, FW_NORMAL.0 as i32);
     let hfont_activity = mkfont_px("Segoe UI", FONT_BODY_PX, FW_NORMAL.0 as i32);
@@ -91,7 +90,6 @@ unsafe fn on_create(hwnd: HWND) {
         inner_w: INNER_W,
         activity_list_rect: RECT::default(),
         hfont,
-        hfont_hdr,
         hfont_b,
         hfont_small,
         hfont_activity,
@@ -139,7 +137,6 @@ unsafe fn on_create(hwnd: HWND) {
         hi,
         &cfg,
         hfont,
-        hfont_hdr,
         hfont_small,
         hfont_btn,
         hfont_bridge,
@@ -230,7 +227,6 @@ unsafe fn build_ui(
     hi: HINSTANCE,
     cfg: &Config,
     hf: HFONT,
-    hf_hdr: HFONT,
     hf_small: HFONT,
     hf_btn: HFONT,
     hf_bridge: HFONT,
@@ -263,19 +259,6 @@ unsafe fn build_ui(
 
     // ── RECENT ACTIVITY ───────────────────────────────────────────────────────
     {
-        mkstatic(
-            hwnd,
-            hi,
-            IDC_ACTIVITY_HDR,
-            "ACTIVITY · LAST 24 HOURS",
-            M,
-            y,
-            INNER_W,
-            HDR_H,
-            hf_hdr,
-        );
-        y += HDR_H + PAD;
-
         let lb_h = MIN_ACTIVITY_LIST_H;
         st.activity_list_top = y;
         st.activity_list_h = lb_h;
@@ -412,36 +395,6 @@ unsafe fn build_ui(
 }
 
 // ── Control helpers ───────────────────────────────────────────────────────────
-
-unsafe fn mkstatic(
-    hwnd: HWND,
-    hi: HINSTANCE,
-    id: u16,
-    text: &str,
-    x: i32,
-    y: i32,
-    w: i32,
-    h: i32,
-    hf: HFONT,
-) -> HWND {
-    let hs = hstring(text);
-    let c = CreateWindowExW(
-        WINDOW_EX_STYLE::default(),
-        w!("STATIC"),
-        &hs,
-        WS_CHILD | WS_VISIBLE | WINDOW_STYLE(SS_LEFT),
-        x,
-        y,
-        w,
-        h,
-        hwnd,
-        HMENU(id as usize as *mut _),
-        hi,
-        None,
-    );
-    SendMessageW(c, WM_SETFONT, WPARAM(hf.0 as usize), LPARAM(1));
-    c
-}
 
 unsafe fn mklink(
     hwnd: HWND,
@@ -802,7 +755,7 @@ unsafe fn layout_bridge_section(
             }
         };
 
-    // Change the folder; reconnect, only while the link is down.
+    // Change the folder; reconnect or disconnect the server.
     place_btn(
         hwnd,
         hi,
@@ -817,13 +770,23 @@ unsafe fn layout_bridge_section(
         hwnd,
         hi,
         IDC_PAIR_DEVICE,
-        "Reconnect Server",
+        "Reconnect",
         M + layout.pair_btn_x,
         layout.btn_y,
-        BRIDGE_PAIR_BTN_W,
+        BRIDGE_SERVER_BTN_W,
         BRIDGE_BTN_H,
     );
-    show_reconnect_button(hwnd);
+    place_btn(
+        hwnd,
+        hi,
+        IDC_DISCONNECT_DEVICE,
+        "Disconnect",
+        M + layout.pair_btn_x + BRIDGE_SERVER_BTN_W + PAD,
+        layout.btn_y,
+        BRIDGE_SERVER_BTN_W,
+        BRIDGE_BTN_H,
+    );
+    show_server_buttons(hwnd);
 
     y += card_h;
     if show_band {

@@ -135,7 +135,6 @@ struct Widgets {
     detail: Retained<NSTextField>,
     eta: Retained<NSTextField>,
     table: Retained<NSTableView>,
-    caption: Retained<NSTextField>,
     scroll: Retained<NSScrollView>,
     login: Retained<NSButton>,
     auto_update: Retained<NSButton>,
@@ -846,10 +845,9 @@ fn paint(ui: &Widgets, s: &StatusSnapshot) {
     // While idle the band is one line: the list moves up into the space of
     // the bar and the detail line.
     let shift = if busy { 0.0 } else { BAND_EXTRA };
-    let cap_frame = rect(PAD, top_y(150.0 - shift, 16.0), 200.0, 16.0);
-    if ui.caption.frame() != cap_frame {
-        ui.caption.setFrame(cap_frame);
-        ui.scroll.setFrame(rect(PAD, top_y(150.0 - shift, ACT_H + shift), W - PAD * 2.0, ACT_H + shift));
+    let list_frame = rect(PAD, top_y(150.0 - shift, ACT_H + shift), W - PAD * 2.0, ACT_H + shift);
+    if ui.scroll.frame() != list_frame {
+        ui.scroll.setFrame(list_frame);
         ui.list_sep.setFrame(rect(PAD, top_y(142.0 - shift, 1.0), W - PAD * 2.0, 1.0));
         ui.empty.setFrame(rect(PAD, top_y(150.0 - shift + (ACT_H + shift) / 2.0 - 10.0, 20.0), W - PAD * 2.0, 20.0));
     }
@@ -1231,14 +1229,11 @@ fn build(mtm: MainThreadMarker) -> Widgets {
     main.addSubview(&eta);
 
     // —— Activity ——
-    let caption = label(mtm, "ACTIVITY · LAST 24 HOURS", rect(PAD, top(150.0, 16.0), 200.0, 16.0), 11.0, true);
-    caption.setHidden(true);
     let list_sep = NSBox::new(mtm);
     list_sep.setBoxType(NSBoxType::Separator);
     list_sep.setTitlePosition(NSTitlePosition::NoTitle);
     list_sep.setFrame(rect(PAD, top(142.0, 1.0), inner, 1.0));
     main.addSubview(&list_sep);
-    main.addSubview(&caption);
 
     let scroll = NSScrollView::new(mtm);
     scroll.setFrame(rect(PAD, top(150.0, ACT_H), inner, ACT_H));
@@ -1376,7 +1371,6 @@ fn build(mtm: MainThreadMarker) -> Widgets {
         detail,
         eta,
         table,
-        caption,
         scroll,
         login,
         auto_update,

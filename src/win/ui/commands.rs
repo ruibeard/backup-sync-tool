@@ -59,6 +59,7 @@ unsafe fn on_command(hwnd: HWND, wp: WPARAM) -> LRESULT {
         IDC_UPDATE_LINK => do_update(hwnd),
         IDC_GITHUB => do_open_repo(hwnd),
         IDC_PAIR_DEVICE => do_pair_device(hwnd),
+        IDC_DISCONNECT_DEVICE => do_disconnect_device(hwnd),
         IDC_PAUSE_SYNC => toggle_pause(hwnd),
         _ => {}
     }
@@ -254,8 +255,8 @@ unsafe fn layout_setup_guide(hwnd: HWND, client_h: i32) {
     for id in [
         IDC_BROWSE_LOCAL,
         IDC_PAIR_DEVICE,
+        IDC_DISCONNECT_DEVICE,
         IDC_PAUSE_SYNC,
-        IDC_ACTIVITY_HDR,
         IDC_ACTIVITY_LIST,
     ] {
         let _ = ShowWindow(GetDlgItem(hwnd, id as i32), SW_HIDE);
@@ -404,7 +405,7 @@ unsafe fn do_pair_device(hwnd: HWND) {
     st.pair_cancel = Some(cancel.clone());
     let raw = hwnd.0 as isize;
 
-    show_reconnect_button(hwnd);
+    show_server_buttons(hwnd);
     show_pair_qr_window(hwnd);
     update_bridge_display(hwnd);
     logs::append(&format!("Pairing with control plane: {api_base}"));
@@ -673,7 +674,7 @@ fn required_client_height(st: &WndState) -> i32 {
     if setup_guide_on(st) {
         return gl(crate::setup_guide::layout::HEIGHT) + GUIDE_MARGIN_Y * 2 + st.bottom_bar_h;
     }
-    let activity_h = HDR_H + PAD + MIN_ACTIVITY_LIST_H + st.post_list_gap + st.post_sync_sect;
+    let activity_h = MIN_ACTIVITY_LIST_H + st.post_list_gap + st.post_sync_sect;
     CONTENT_TOP_PAD + bridge_h + activity_h + st.bottom_bar_h
 }
 
@@ -740,9 +741,7 @@ unsafe fn layout_main(hwnd: HWND) {
     for id in SETUP_BTN_IDS {
         let _ = ShowWindow(GetDlgItem(hwnd, id as i32), SW_HIDE);
     }
-    for id in [IDC_ACTIVITY_HDR, IDC_ACTIVITY_LIST] {
-        let _ = ShowWindow(GetDlgItem(hwnd, id as i32), SW_SHOW);
-    }
+    let _ = ShowWindow(GetDlgItem(hwnd, IDC_ACTIVITY_LIST as i32), SW_SHOW);
 
     y = layout_bridge_section(
         hwnd,
@@ -752,17 +751,6 @@ unsafe fn layout_main(hwnd: HWND) {
         (*st).hfont_bridge,
     );
 
-    SetWindowPos(
-        GetDlgItem(hwnd, IDC_ACTIVITY_HDR as i32),
-        None,
-        M,
-        y,
-        (*st).inner_w,
-        HDR_H,
-        SWP_NOZORDER,
-    )
-    .ok();
-    y += HDR_H + PAD;
     (*st).activity_list_top = y;
 
     let footer_top = client_h - (*st).bottom_bar_h;

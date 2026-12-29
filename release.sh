@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Release BOTH platforms: ./release.sh
+# Release BOTH platforms: ./release.sh [version]   (default: last number + 1)
 # bump + push -> Windows pull + build (remote) -> copy bundle back -> notarized mac -> tag -> GitHub
 set -euo pipefail
 cd "$(dirname "$0")"
@@ -13,7 +13,7 @@ command -v gh >/dev/null || { echo "need gh" >&2; exit 1; }
 BRANCH="$(git rev-parse --abbrev-ref HEAD)"
 OLD="$(awk -F'"' '/^version = /{print $2; exit}' Cargo.toml)"
 IFS=. read -r MA MI PA <<<"$OLD"
-NEW="$MA.$MI.$((PA + 1))"
+NEW="${1:-$MA.$MI.$((PA + 1))}"
 TAG="v$NEW"
 git rev-parse -q --verify "refs/tags/$TAG" >/dev/null && { echo "tag exists: $TAG" >&2; exit 1; }
 
