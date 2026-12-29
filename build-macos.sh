@@ -66,12 +66,22 @@ cat > "$APP/Contents/Info.plist" <<EOF
 </dict></plist>
 EOF
 
+# Finder icons: a sandboxed extension that reads one status file and nothing else.
+FINDER="$APP/Contents/PlugIns/FinderIcons.appex"
+mkdir -p "$FINDER/Contents/MacOS"
+xcrun swiftc -O -parse-as-library -application-extension -module-name FinderIcons \
+  -target "$(uname -m)-apple-macos12.0" -framework FinderSync \
+  -Xlinker -e -Xlinker _NSExtensionMain \
+  src/macos/finder/FinderIcons.swift -o "$FINDER/Contents/MacOS/FinderIcons"
+sed -e "s/@ID@/$ID/" -e "s/@VER@/$VER/" src/macos/finder/Info.plist > "$FINDER/Contents/Info.plist"
+
 xattr -cr "$APP" 2>/dev/null || true
 if [[ $NOTARIZE -eq 1 ]]; then
   SIGN_ARGS=(--options runtime --timestamp)
 else
   SIGN_ARGS=(--timestamp=none)
 fi
+codesign --force --sign "$SIGN" "${SIGN_ARGS[@]}" --entitlements src/macos/finder/entitlements.plist "$FINDER"
 codesign --force --sign "$SIGN" "${SIGN_ARGS[@]}" "$APP/Contents/MacOS/backupsynctool"
 codesign --force --sign "$SIGN" --identifier "$ID" "${SIGN_ARGS[@]}" "$APP"
 codesign --verify --strict --verbose=2 "$APP"

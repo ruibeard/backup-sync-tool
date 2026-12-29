@@ -802,7 +802,7 @@ unsafe fn layout_bridge_section(
             }
         };
 
-    // One button per side, as on macOS: change the folder; server actions.
+    // Change the folder; reconnect, only while the link is down.
     place_btn(
         hwnd,
         hi,
@@ -823,8 +823,7 @@ unsafe fn layout_bridge_section(
         BRIDGE_PAIR_BTN_W,
         BRIDGE_BTN_H,
     );
-    place_btn(hwnd, hi, IDC_SERVER_MENU, "⋯", 0, layout.btn_y, BRIDGE_MENU_BTN_W, BRIDGE_BTN_H);
-    place_server_buttons(hwnd);
+    show_reconnect_button(hwnd);
 
     y += card_h;
     if show_band {

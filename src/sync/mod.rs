@@ -8,6 +8,7 @@
 //! Files are stored whole under their real name and path. The device holds no
 //! store keys.
 
+mod badges;
 mod client;
 mod ignore;
 mod pool;
@@ -18,6 +19,7 @@ mod watch;
 use crate::app::{AppCommand, Transfer};
 use crate::config::{self, Config};
 use crate::logs;
+use badges::Badges;
 use client::{ApiError, Method, MoveRequest, RemoteFile, SyncApiClient};
 use state::{state_path, SyncState, Synced};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -108,6 +110,7 @@ pub struct SyncEngine {
 
 /// Remove the per-device last-synced state file (called on disconnect).
 pub fn remove_state(device_uuid: &str) {
+    badges::clear();
     let uuid = device_uuid.trim();
     if !uuid.is_empty() {
         let _ = fs::remove_file(state_path(uuid));
@@ -168,6 +171,7 @@ struct Reporter {
     last: Option<(bool, &'static str, u64, u64, u64, Transfer)>,
     last_size: Option<(u64, u64)>,
     last_upload_only: Option<bool>,
+    badges: Arc<Badges>,
 }
 
 impl Reporter {
@@ -177,6 +181,7 @@ impl Reporter {
             last: None,
             last_size: None,
             last_upload_only: None,
+            badges: Arc::default(),
         }
     }
 
@@ -318,6 +323,7 @@ fn run_loop(cfg: Config, stop: Arc<AtomicBool>, mut reporter: Reporter) {
     // No download runs yet: temp files here are left from a killed app.
     remove_stale_temps(&ctx.root);
     let mut state = SyncState::load_for(&state_path, &ctx.root.to_string_lossy());
+    reporter.badges.clear_unless(&state.root);
     let dirty = Arc::new(AtomicBool::new(true));
     let _watcher = FolderWatcher::start(&ctx.root, Arc::clone(&dirty));
     reporter.folder_size(&state);
@@ -345,6 +351,7 @@ fn run_loop(cfg: Config, stop: Arc<AtomicBool>, mut reporter: Reporter) {
             Err(ApiError::Auth(err)) => {
                 logs::append(&format!("sync: auth error: {err}"));
                 let _ = state.save(&state_path);
+                badges::clear();
                 reporter.failed("This computer was disconnected. Pair it again.");
                 return;
             }
@@ -555,8 +562,14 @@ fn sync_round(
         reporter.status(true, "scanning", local, 0, 0, Transfer::default());
     }
 
+    let checked = badges::now_ms();
     let mut files = scan_files(&ctx.root).map_err(ApiError::Other)?;
-    files.retain(|rel, _| !ignore.matches(rel));
+    let mut skipped = HashSet::new();
+    files.retain(|rel, _| {
+        let ignored = ignore.matched(rel);
+        skipped.extend(ignored.map(str::to_string));
+        ignored.is_none()
+    });
     let mut plan = make_plan(
         ctx,
         state,
@@ -566,6 +579,25 @@ fn sync_round(
         &reporter.tx,
         local as u64,
     );
+    skipped.extend(
+        ctx.oversize_logged
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .iter()
+            .cloned(),
+    );
+    let pending = files
+        .keys()
+        .filter(|rel| !state.files.contains_key(*rel) && !skipped.contains(*rel))
+        .chain(plan.uploads.iter().map(|u| &u.rel))
+        .chain(plan.downloads.iter().map(|d| &d.rel))
+        .chain(plan.remote_moves.iter().map(|m| &m.upload.rel))
+        .chain(plan.local_moves.iter().map(|m| &m.download.rel))
+        .cloned()
+        .collect();
+    reporter
+        .badges
+        .planned(state.root.clone(), checked, pending, skipped);
     // The hashing above reports past the reporter: send the next status
     // even when it equals the last one the reporter sent.
     reporter.last = None;
@@ -604,12 +636,14 @@ fn sync_round(
     let base = (ctx.store.bytes_sent(), ctx.store.bytes_received());
     let finished = AtomicBool::new(false);
     let tx = reporter.tx.clone();
+    let badges = Arc::clone(&reporter.badges);
     let result = thread::scope(|scope| {
-        scope.spawn(|| progress_ticker(ctx, &tx, &finished, local as u64, transfer, base));
+        scope.spawn(|| progress_ticker(ctx, &tx, &badges, &finished, local as u64, transfer, base));
         let result = run_plan(ctx, state, &mut plan, reporter, &mut out);
         finished.store(true, Ordering::Release);
         result
     });
+    badges.save(true);
     result?;
     Ok(out)
 }
@@ -618,6 +652,7 @@ fn sync_round(
 fn progress_ticker(
     ctx: &Ctx,
     tx: &Sender<AppCommand>,
+    badges: &Badges,
     finished: &AtomicBool,
     local: u64,
     transfer: Transfer,
@@ -649,6 +684,7 @@ fn progress_ticker(
             }
         }
         let _ = tx.send(AppCommand::FileProgress(ctx.store.file_progress()));
+        badges.save(false);
         let rate_bps = transfer_rate(&samples);
         let done = ctx.files_done.load(Ordering::Relaxed);
         let skipped = ctx.up_skipped.load(Ordering::Relaxed);
@@ -1089,6 +1125,7 @@ fn move_local_all(
                         mtime_ns,
                     },
                 );
+                reporter.badges.done(&to);
                 moved.push(to);
                 out.changed = true;
             }
@@ -1218,6 +1255,7 @@ fn move_remote_all(
                                 mtime_ns: u.local.mtime_ns,
                             },
                         );
+                        reporter.badges.done(&u.rel);
                     } else {
                         out.retry = true;
                     }
@@ -1396,7 +1434,10 @@ fn upload_all(
             });
             ctx.files_done.fetch_add(1, Ordering::Relaxed);
             match &result {
-                Ok(_) => reporter.line(format!("Uploaded {}", u.rel)),
+                Ok(_) => {
+                    reporter.badges.done(&u.rel);
+                    reporter.line(format!("Uploaded {}", u.rel))
+                }
                 Err(err) if err == CHANGING => {
                     reporter.line(format!("Waiting to upload {}", u.rel))
                 }
@@ -1463,7 +1504,10 @@ fn download_all(
             let result = download_one(ctx, &book, i, d, reporter);
             ctx.files_done.fetch_add(1, Ordering::Relaxed);
             match &result {
-                Ok(_) => reporter.line(format!("Downloaded {}", d.rel)),
+                Ok(_) => {
+                    reporter.badges.done(&d.rel);
+                    reporter.line(format!("Downloaded {}", d.rel))
+                }
                 Err(err) if err == CHANGING => {
                     reporter.line(format!("Waiting to download {}", d.rel))
                 }

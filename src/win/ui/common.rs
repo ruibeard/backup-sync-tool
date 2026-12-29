@@ -294,7 +294,6 @@ const IDC_GITHUB: u16 = 211;
 const IDC_AUTHOR: u16 = 212;
 const IDC_ACTIVITY_HDR: u16 = 215;
 const IDC_PAIR_DEVICE: u16 = 217;
-const IDC_SERVER_MENU: u16 = 224;
 const IDC_PAUSE_SYNC: u16 = 225;
 // Setup guide buttons (see `crate::setup_guide`).
 const IDC_SETUP_QR: u16 = 226;
@@ -357,7 +356,6 @@ const BRIDGE_BTN_H: i32 = 30;
 const BRIDGE_HEADER_H: i32 = BRIDGE_ICO_TILE + 5 + BRIDGE_NAME_H + 2 + BRIDGE_PATH_H;
 const BRIDGE_BROWSE_BTN_W: i32 = 82;
 const BRIDGE_PAIR_BTN_W: i32 = 150;
-const BRIDGE_MENU_BTN_W: i32 = 36;
 const BRIDGE_DIVIDER_VPAD: i32 = 12;
 const BRIDGE_NAME_H: i32 = 20;
 const BRIDGE_CONN_LABEL_H: i32 = 18;
@@ -381,10 +379,7 @@ struct BridgeLayout {
     divider_y: i32,
     btn_y: i32,
     browse_btn_x: i32,
-    /// "Reconnect Server", with the "⋯" button after it.
     pair_btn_x: i32,
-    /// The "⋯" button when it stands alone.
-    menu_btn_x: i32,
     left_tile: RECT,
     right_tile: RECT,
     left_ico: RECT,
@@ -438,8 +433,7 @@ fn bridge_layout_at(top: i32, inner_w: i32) -> BridgeLayout {
         divider_y,
         btn_y,
         browse_btn_x: left_node_x + (node_w - BRIDGE_BROWSE_BTN_W) / 2,
-        pair_btn_x: right_node_x + (node_w - BRIDGE_PAIR_BTN_W - PAD - BRIDGE_MENU_BTN_W) / 2,
-        menu_btn_x: right_node_x + (node_w - BRIDGE_MENU_BTN_W) / 2,
+        pair_btn_x: right_node_x + (node_w - BRIDGE_PAIR_BTN_W) / 2,
         left_tile,
         right_tile,
         left_ico,

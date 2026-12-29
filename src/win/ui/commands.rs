@@ -59,32 +59,10 @@ unsafe fn on_command(hwnd: HWND, wp: WPARAM) -> LRESULT {
         IDC_UPDATE_LINK => do_update(hwnd),
         IDC_GITHUB => do_open_repo(hwnd),
         IDC_PAIR_DEVICE => do_pair_device(hwnd),
-        IDC_SERVER_MENU => show_server_menu(hwnd),
         IDC_PAUSE_SYNC => toggle_pause(hwnd),
         _ => {}
     }
     LRESULT(0)
-}
-
-/// The "⋯" button: the same two actions as on macOS.
-unsafe fn show_server_menu(hwnd: HWND) {
-    const ID_RECONNECT: usize = 1;
-    const ID_DISCONNECT: usize = 2;
-    let Ok(menu) = CreatePopupMenu() else {
-        return;
-    };
-    let _ = AppendMenuW(menu, MF_STRING, ID_RECONNECT, w!("Reconnect Server…"));
-    let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-    let _ = AppendMenuW(menu, MF_STRING, ID_DISCONNECT, w!("Disconnect…"));
-    let mut rc = RECT::default();
-    GetWindowRect(GetDlgItem(hwnd, IDC_SERVER_MENU as i32), &mut rc).ok();
-    let cmd = TrackPopupMenu(menu, TPM_RETURNCMD, rc.left, rc.bottom, Some(0), hwnd, None);
-    let _ = DestroyMenu(menu);
-    match cmd.0 as usize {
-        ID_RECONNECT => do_pair_device(hwnd),
-        ID_DISCONNECT => do_disconnect_device(hwnd),
-        _ => {}
-    }
 }
 
 unsafe fn do_disconnect_device(hwnd: HWND) {
@@ -276,7 +254,6 @@ unsafe fn layout_setup_guide(hwnd: HWND, client_h: i32) {
     for id in [
         IDC_BROWSE_LOCAL,
         IDC_PAIR_DEVICE,
-        IDC_SERVER_MENU,
         IDC_PAUSE_SYNC,
         IDC_ACTIVITY_HDR,
         IDC_ACTIVITY_LIST,
@@ -427,7 +404,7 @@ unsafe fn do_pair_device(hwnd: HWND) {
     st.pair_cancel = Some(cancel.clone());
     let raw = hwnd.0 as isize;
 
-    place_server_buttons(hwnd);
+    show_reconnect_button(hwnd);
     show_pair_qr_window(hwnd);
     update_bridge_display(hwnd);
     logs::append(&format!("Pairing with control plane: {api_base}"));

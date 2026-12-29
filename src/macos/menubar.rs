@@ -9,7 +9,7 @@ use crate::macos::status_window::{self, StatusAction, StatusSnapshot};
 use crate::updater::{self, CheckResult};
 use dispatch::Queue;
 use objc2::rc::Retained;
-use objc2::runtime::{AnyObject, ProtocolObject};
+use objc2::runtime::{AnyClass, AnyObject, ProtocolObject};
 use objc2::{define_class, msg_send, sel, MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{
     NSApplication, NSApplicationActivationPolicy, NSApplicationDelegate, NSButton, NSColor, NSFont,
@@ -81,6 +81,12 @@ define_class!(
         #[unsafe(method(bstLogs:))]
         fn bst_logs(&self, _: Option<&AnyObject>) {
             do_open_logs();
+        }
+        #[unsafe(method(bstFinderIcons:))]
+        fn bst_finder_icons(&self, _: Option<&AnyObject>) {
+            if let Some(finder) = finder_sync() {
+                let _: () = unsafe { msg_send![finder, showExtensionManagementInterface] };
+            }
         }
         #[unsafe(method(bstControlPlane:))]
         fn bst_control_plane(&self, _: Option<&AnyObject>) {
@@ -375,6 +381,15 @@ thread_local! {
     static OPEN_MENU: std::cell::RefCell<Option<Retained<NSMenu>>> = const { std::cell::RefCell::new(None) };
     /// Full paths of the "Recent" rows, by menu item tag.
     static RECENT: std::cell::RefCell<Vec<std::path::PathBuf>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[link(name = "FinderSync", kind = "framework")]
+extern "C" {}
+
+/// macOS keeps a new Finder extension off until the user turns it on in
+/// System Settings; this class tells its state and opens that page.
+fn finder_sync() -> Option<&'static AnyClass> {
+    AnyClass::get(c"FIFinderSyncController")
 }
 
 /// Pause or resume. Stopping can wait for a file part, so it runs off the main thread.
@@ -1366,6 +1381,10 @@ fn show_tray_menu() {
     let auto = menu_item(mtm, &t, "Auto-update", Some(sel!(bstAuto:)));
     auto.setState(if auto_on { 1 } else { 0 });
     adv.addItem(&auto);
+    let icons = menu_item(mtm, &t, "Finder Icons…", Some(sel!(bstFinderIcons:)));
+    let icons_on = finder_sync().is_some_and(|f| unsafe { msg_send![f, isExtensionEnabled] });
+    icons.setState(if icons_on { 1 } else { 0 });
+    adv.addItem(&icons);
     adv.addItem(&NSMenuItem::separatorItem(mtm));
     adv.addItem(&menu_item(mtm, &t, "Control plane URL…", Some(sel!(bstControlPlane:))));
     adv.addItem(&menu_item(mtm, &t, "Open Logs", Some(sel!(bstLogs:))));

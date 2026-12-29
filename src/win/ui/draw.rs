@@ -4,7 +4,6 @@ const BORDERLESS_IDS: &[u16] = &[IDC_GITHUB];
 const BRIDGE_BTN_IDS: &[u16] = &[
     IDC_BROWSE_LOCAL,
     IDC_PAIR_DEVICE,
-    IDC_SERVER_MENU,
     IDC_PAUSE_SYNC,
 ];
 

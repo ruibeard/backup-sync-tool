@@ -33,6 +33,14 @@ impl Ignore {
         Self { patterns }
     }
 
+    /// The top ignored path that holds `rel`: its first ignored folder, or
+    /// the file itself.
+    pub fn matched<'a>(&self, rel: &'a str) -> Option<&'a str> {
+        prefixes(rel)
+            .find(|folder| self.matches(folder))
+            .or_else(|| self.matches(rel).then_some(rel))
+    }
+
     pub fn matches(&self, rel: &str) -> bool {
         self.patterns.iter().any(|p| {
             if let Some(dir) = p.strip_suffix('/') {
@@ -90,6 +98,9 @@ mod tests {
         assert!(!ig.matches("models/JOH1.glb"));
         assert!(!ig.matches("models/sub/JOH1-massing.glb"));
         assert!(!ig.matches(".bstignore"));
+        assert_eq!(ig.matched("rollback/deep/a.glb"), Some("rollback"));
+        assert_eq!(ig.matched("a/b/c.tmp"), Some("a/b/c.tmp"));
+        assert_eq!(ig.matched("a/b/c.txt"), None);
     }
 
     #[test]

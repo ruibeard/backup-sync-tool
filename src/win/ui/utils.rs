@@ -56,7 +56,7 @@ unsafe fn update_bridge_display(hwnd: HWND) {
     if want_band != has_band {
         layout_main(hwnd);
     } else {
-        place_server_buttons(hwnd);
+        show_reconnect_button(hwnd);
     }
 }
 
@@ -83,26 +83,16 @@ unsafe fn start_connection_check(hwnd: HWND) {
     .ok();
 }
 
-/// Connected: only "⋯". Link down: "Reconnect Server" in front of it. Not
-/// paired: the setup guide has its own buttons.
-unsafe fn place_server_buttons(hwnd: HWND) {
-    let st = stmut(hwnd);
-    let menu = GetDlgItem(hwnd, IDC_SERVER_MENU as i32);
-    if menu.0.is_null() {
+/// "Reconnect Server" shows only while the link is down. Not paired: the setup
+/// guide has its own buttons.
+unsafe fn show_reconnect_button(hwnd: HWND) {
+    let button = GetDlgItem(hwnd, IDC_PAIR_DEVICE as i32);
+    if button.0.is_null() {
         return;
     }
-    let shown = st.pair_cancel.is_none() && !setup_guide_on(st);
-    let reconnect = shown && !st.bridge_conn_ok && !st.connecting;
-    let layout = bridge_layout_at(st.bridge_rect.top, st.inner_w);
-    let x = if reconnect {
-        layout.pair_btn_x + BRIDGE_PAIR_BTN_W + PAD
-    } else {
-        layout.menu_btn_x
-    };
-    SetWindowPos(menu, None, M + x, layout.btn_y, 0, 0, SWP_NOZORDER | SWP_NOSIZE).ok();
-    for (button, show) in [(GetDlgItem(hwnd, IDC_PAIR_DEVICE as i32), reconnect), (menu, shown)] {
-        let _ = ShowWindow(button, if show { SW_SHOW } else { SW_HIDE });
-    }
+    let st = stmut(hwnd);
+    let show = st.pair_cancel.is_none() && !setup_guide_on(st) && !st.bridge_conn_ok && !st.connecting;
+    let _ = ShowWindow(button, if show { SW_SHOW } else { SW_HIDE });
 }
 
 /// Whether the mouse is on the folder icon, path or size.
@@ -121,7 +111,7 @@ unsafe fn over_folder(hwnd: HWND) -> bool {
 }
 
 unsafe fn update_pair_button_enabled(hwnd: HWND) {
-    place_server_buttons(hwnd);
+    show_reconnect_button(hwnd);
     refresh_setup_guide(hwnd);
 }
 
