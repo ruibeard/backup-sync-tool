@@ -302,7 +302,7 @@ pub fn run(start_minimized: bool) {
             shared_up.update_available.store(true, Ordering::SeqCst);
             refresh_status_window(&shared_up);
             if auto {
-                install_update(&shared_up, &info);
+                install_update(&shared_up, &info, start_minimized);
             }
         }
         CheckResult::UpToDate => {
@@ -834,9 +834,9 @@ fn run_pair_attempt(shared: &Shared) -> PairAttempt {
 }
 
 /// Success ends the process; a failure leaves this version running.
-fn install_update(shared: &Shared, update: &updater::UpdateInfo) {
+fn install_update(shared: &Shared, update: &updater::UpdateInfo, background: bool) {
     tip(&shared.tray, &format!("Downloading v{}…", update.version));
-    if let Err(err) = updater::download_and_replace(update) {
+    if let Err(err) = updater::download_and_replace(update, background) {
         logs::append(&format!("Update failed: {err}"));
         tip(&shared.tray, &format!("Update failed: {err}"));
     }
@@ -850,7 +850,7 @@ fn start_update(shared: &Shared) {
             CheckResult::UpdateAvailable(info) => {
                 shared.update_available.store(true, Ordering::SeqCst);
                 refresh_status_window(&shared);
-                install_update(&shared, &info);
+                install_update(&shared, &info, false);
             }
             CheckResult::UpToDate => {
                 shared.update_available.store(false, Ordering::SeqCst);

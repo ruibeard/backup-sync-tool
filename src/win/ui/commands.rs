@@ -493,8 +493,10 @@ unsafe fn start_update_install(hwnd: HWND, update: crate::updater::UpdateInfo) {
     let app = stmut(hwnd).app.clone();
     let raw = hwnd.0 as isize;
     std::thread::spawn(move || {
+        let hwnd = HWND(raw as *mut _);
+        let hidden = unsafe { !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() };
         // Success ends the process; a failure leaves this version running.
-        if let Err(error) = crate::updater::download_and_replace(&update) {
+        if let Err(error) = crate::updater::download_and_replace(&update, hidden) {
             let message = format!("Update failed: {error}");
             logs::append(&message);
             let _ = app.send(crate::app::AppCommand::Activity(Activity::Info(message)));

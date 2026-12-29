@@ -108,7 +108,8 @@ fn find_asset_for_platform(assets: &[GhAsset]) -> Option<&GhAsset> {
 }
 
 /// Download the release, check it, swap the app and quit. Returns only on failure.
-pub fn download_and_replace(update: &UpdateInfo) -> Result<(), String> {
+/// `background`: the new version starts hidden, because this one was hidden.
+pub fn download_and_replace(update: &UpdateInfo, background: bool) -> Result<(), String> {
     let mut buf = Vec::new();
     ureq::get(&update.url)
         .set("User-Agent", "backup-sync-tool-updater")
@@ -122,9 +123,9 @@ pub fn download_and_replace(update: &UpdateInfo) -> Result<(), String> {
 
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     #[cfg(windows)]
-    replace_windows(&exe, &buf)?;
+    replace_windows(&exe, &buf, background)?;
     #[cfg(target_os = "macos")]
-    replace_macos(&exe, &buf)?;
+    replace_macos(&exe, &buf, background)?;
     std::process::exit(0);
 }
 
@@ -143,7 +144,11 @@ fn verify_digest(buf: &[u8], digest: Option<&str>) -> Result<(), String> {
 }
 
 #[cfg(windows)]
-fn replace_windows(exe: &Path, buf: &[u8]) -> Result<(), String> {
+fn replace_windows(exe: &Path, buf: &[u8], background: bool) -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+    // No console window flashes up while the update installs.
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
     let stage = std::env::temp_dir().join(format!("backupsynctool-update-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&stage);
     std::fs::create_dir_all(&stage).map_err(|e| e.to_string())?;
@@ -168,6 +173,7 @@ fn replace_windows(exe: &Path, buf: &[u8]) -> Result<(), String> {
     );
     let status = std::process::Command::new("powershell.exe")
         .args(["-NoProfile", "-NonInteractive", "-Command", &ps])
+        .creation_flags(CREATE_NO_WINDOW)
         .status()
         .map_err(|error| format!("Could not extract update bundle: {error}"))?;
     if !status.success() || !app.is_file() {
@@ -190,7 +196,7 @@ fn replace_windows(exe: &Path, buf: &[u8]) -> Result<(), String> {
          )\r\n\
          move /y \"%~dp0backupsynctool.old.exe\" \"%BST_APP%\" >nul 2>&1\r\n\
          :app_done\r\n\
-         start \"\" \"%BST_APP%\"\r\n\
+         start \"\" \"%BST_APP%\" %BST_ARGS%\r\n\
          (goto) 2>nul & rmdir /s /q \"%~dp0\"\r\n";
     std::fs::write(&bat_path, bat).map_err(|e| e.to_string())?;
 
@@ -198,6 +204,8 @@ fn replace_windows(exe: &Path, buf: &[u8]) -> Result<(), String> {
         .arg("/c")
         .arg(&bat_path)
         .env("BST_APP", exe)
+        .env("BST_ARGS", if background { "--background" } else { "" })
+        .creation_flags(CREATE_NO_WINDOW)
         .spawn()
         .map_err(|e| e.to_string())?;
     Ok(())
@@ -209,7 +217,7 @@ fn powershell_literal(path: &Path) -> String {
 }
 
 #[cfg(target_os = "macos")]
-fn replace_macos(exe: &Path, buf: &[u8]) -> Result<(), String> {
+fn replace_macos(exe: &Path, buf: &[u8], background: bool) -> Result<(), String> {
     let staged_app = extract_via_system_tar(buf)?;
     let app_root = macos_app_root(exe)?;
     verify_macos_update_app(&staged_app, &app_root)?;
@@ -247,17 +255,18 @@ fn replace_macos(exe: &Path, buf: &[u8]) -> Result<(), String> {
         "#!/bin/bash\nset -e\nsleep 1\n\
          mv {current} {rollback}\n\
          if mv {prepared} {current}; then\n\
-           open {current}\n\
+           open {current}{args}\n\
            rm -rf {rollback} {stage}\n\
          else\n\
            mv {rollback} {current}\n\
-           open {current}\n\
+           open {current}{args}\n\
            exit 12\n\
          fi\n",
         current = bash_literal(&app_root),
         rollback = bash_literal(&rollback),
         prepared = bash_literal(&prepared),
         stage = bash_literal(stage),
+        args = if background { " --args --background" } else { "" },
     );
     std::fs::write(&script_path, script).map_err(|e| e.to_string())?;
     set_executable(&script_path)?;
