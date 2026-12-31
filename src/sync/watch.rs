@@ -58,6 +58,9 @@ impl FolderWatcher {
 
         let stop_thread = Arc::clone(&stop);
         let dirty_thread = Arc::clone(&dirty);
+        // macOS reports real paths, also when `root` goes through a link.
+        let watched = if cfg!(windows) { None } else { root.canonicalize().ok() }
+            .unwrap_or_else(|| root.to_path_buf());
         let handle = thread::Builder::new()
             .name("fs-watch".into())
             .spawn(move || {
@@ -65,7 +68,7 @@ impl FolderWatcher {
                     match rx.recv_timeout(Duration::from_millis(250)) {
                         Ok(Ok(event)) => {
                             if event_is_interesting(&event.kind)
-                                && !only_ignored_files(&event.paths)
+                                && !only_ignored_files(&watched, &event.paths)
                             {
                                 dirty_thread.store(true, Ordering::Release);
                             }
@@ -98,12 +101,15 @@ impl Drop for FolderWatcher {
     }
 }
 
-/// Temp files and OS junk are not user changes.
-fn only_ignored_files(paths: &[std::path::PathBuf]) -> bool {
+/// Unfinished files and OS junk, also inside an ignored folder, are not user
+/// changes. A path spelled another way than `root` is judged by its name.
+fn only_ignored_files(root: &Path, paths: &[std::path::PathBuf]) -> bool {
     !paths.is_empty()
         && paths.iter().all(|p| {
-            p.file_name()
-                .is_some_and(|n| super::is_ignored(&n.to_string_lossy()))
+            p.strip_prefix(root)
+                .ok()
+                .or(p.file_name().map(Path::new))
+                .is_some_and(|rel| rel.iter().any(|n| super::is_ignored(&n.to_string_lossy())))
         })
 }
 
@@ -121,13 +127,47 @@ mod tests {
 
     #[test]
     fn temp_only_events_are_ignored() {
-        let tmp = PathBuf::from("/w/docs/.7.bst-tmp");
-        let real = PathBuf::from("/w/docs/a.txt");
-        assert!(only_ignored_files(std::slice::from_ref(&tmp)));
+        // Only names inside the watch folder count, not the folder's own path.
+        let root = Path::new("/old.tmp/w");
+        let only_ignored = |paths: &[&str]| {
+            let paths: Vec<_> = paths.iter().map(PathBuf::from).collect();
+            only_ignored_files(root, &paths)
+        };
+        let (tmp, real) = ("/old.tmp/w/docs/.7.bst-tmp", "/old.tmp/w/docs/a.txt");
+        assert!(only_ignored(&[tmp]));
         // A rename from temp to target must still wake the engine.
-        assert!(!only_ignored_files(&[tmp, real.clone()]));
-        assert!(!only_ignored_files(&[real]));
-        assert!(!only_ignored_files(&[]));
-        assert!(only_ignored_files(&[PathBuf::from("/w/docs/.DS_Store")]));
+        assert!(!only_ignored(&[tmp, real]));
+        assert!(!only_ignored(&[real]));
+        assert!(!only_ignored(&["/old.tmp/w"]));
+        assert!(!only_ignored(&[]));
+        assert!(only_ignored(&["/old.tmp/w/docs/.DS_Store"]));
+        assert!(only_ignored(&["/old.tmp/w/.tmp.driveupload/209710"]));
+        assert!(only_ignored(&["/elsewhere/.DS_Store"]));
+        assert!(!only_ignored(&["/elsewhere/a.txt"]));
+    }
+
+    #[test]
+    fn only_real_files_wake_the_engine() {
+        let root = std::env::temp_dir().join(format!("bst-watch-{}", std::process::id()));
+        let drive = root.join(".tmp.driveupload");
+        std::fs::create_dir_all(&drive).unwrap();
+        let dirty = Arc::new(AtomicBool::new(false));
+        let watcher = FolderWatcher::start(&root, Arc::clone(&dirty));
+        // Events of the folders made above may still arrive.
+        thread::sleep(Duration::from_secs(1));
+        dirty.store(false, Ordering::Release);
+        for piece in 0..20 {
+            std::fs::write(drive.join(piece.to_string()), b"piece").unwrap();
+        }
+        thread::sleep(Duration::from_secs(1));
+        assert!(!dirty.load(Ordering::Acquire), "a piece woke the engine");
+        std::fs::write(root.join("a.txt"), b"a").unwrap();
+        let woke = (0..50).any(|_| {
+            thread::sleep(Duration::from_millis(100));
+            dirty.load(Ordering::Acquire)
+        });
+        assert!(woke, "a real file did not wake the engine");
+        drop(watcher);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

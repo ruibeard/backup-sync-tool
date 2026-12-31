@@ -37,7 +37,12 @@ use watch::FolderWatcher;
 /// Temp files (downloads in progress) end with this.
 const TEMP_SUFFIX: &str = ".bst-tmp";
 
-/// OS files that never sync: Finder, Spotlight, Explorer and Office lock files.
+/// Endings of files that are still being written, ours first. The program
+/// gives the file its real name when it is complete, and that one syncs.
+const UNFINISHED: &[&str] = &[TEMP_SUFFIX, ".tmp", ".crdownload", ".part", ".partial"];
+
+/// Names that never sync: OS files, and the folders where Google Drive and
+/// Dropbox keep pieces of files they are still moving.
 const IGNORED_NAMES: &[&str] = &[
     ".DS_Store",
     ".localized",
@@ -49,15 +54,19 @@ const IGNORED_NAMES: &[&str] = &[
     "Thumbs.db",
     "desktop.ini",
     "$RECYCLE.BIN",
+    ".tmp.driveupload",
+    ".tmp.drivedownload",
+    ".dropbox.cache",
 ];
 
-/// True for our temp files, OS junk and the half-written zip that XD Software
-/// renames to `backup-….zip` when it is complete. Scan, watcher and pull all skip them.
+/// True for unfinished files, lock files and OS junk. Scan, watcher and pull
+/// all skip them.
 fn is_ignored(name: &str) -> bool {
-    name.ends_with(TEMP_SUFFIX)
+    let lower = name.to_ascii_lowercase();
+    UNFINISHED.iter().any(|end| lower.ends_with(end))
         || name.starts_with("._")
         || name.starts_with("~$")
-        || (name.starts_with("DotNetZip-") && name.ends_with(".tmp"))
+        || name.starts_with(".~lock.")
         || IGNORED_NAMES.iter().any(|n| n.eq_ignore_ascii_case(name))
 }
 
@@ -2164,20 +2173,26 @@ mod tests {
     }
 
     #[test]
-    fn scan_ignores_os_junk() {
+    fn scan_ignores_junk_and_unfinished_files() {
         let root = temp_root("scan-junk");
         fs::write(root.join("a.txt"), b"a").unwrap();
         fs::write(root.join(".DS_Store"), b"x").unwrap();
         fs::write(root.join("._a.txt"), b"x").unwrap();
         fs::write(root.join("~$report.docx"), b"x").unwrap();
         fs::write(root.join("DotNetZip-0k0b4th5.tmp"), b"x").unwrap();
-        fs::create_dir_all(root.join(".Trashes")).unwrap();
-        fs::write(root.join(".Trashes/b.txt"), b"x").unwrap();
+        fs::write(root.join("~WRL0001.TMP"), b"x").unwrap();
+        fs::write(root.join("film.mp4.crdownload"), b"x").unwrap();
+        for dir in [".Trashes", ".tmp.driveupload", ".tmp.drivedownload"] {
+            fs::create_dir_all(root.join(dir)).unwrap();
+            fs::write(root.join(dir).join("209710"), b"x").unwrap();
+        }
         let files = scan_files(&root).unwrap().files;
         assert_eq!(files.keys().collect::<Vec<_>>(), vec!["a.txt"]);
         assert!(is_ignored_path("docs/.DS_Store"));
         assert!(!is_ignored_path("docs/a.txt"));
+        assert!(is_ignored_path(".tmp.driveupload/209710"));
         assert!(!is_ignored_path("docs/DotNetZip-notes.zip"));
+        assert!(!is_ignored_path("docs/tmp/backup.part1.rar"));
         let _ = fs::remove_dir_all(root);
     }
 
@@ -2642,6 +2657,39 @@ mod tests {
             .map(|f| f.path)
             .collect();
         assert!(listed.contains("moved/deep/big.bin") && !listed.contains("docs/deep/big.bin"));
+
+        // 7. Google Drive moves pieces of files through a folder in here, and
+        // a browser is still downloading. None of it reaches the bucket or B.
+        // A piece that an older version sent is left alone on both sides.
+        let drive = a.root.join(".tmp.driveupload");
+        fs::create_dir_all(&drive).unwrap();
+        fs::write(drive.join("209684"), b"sent by an older version").unwrap();
+        let old = ".tmp.driveupload/209684".to_string();
+        let url = a.api.sign(Method::Put, std::slice::from_ref(&old)).unwrap();
+        let etag = a.store.put_file(&url[0], &drive.join("209684")).unwrap();
+        let known = Local::read(&drive.join("209684")).unwrap().synced(etag);
+        sa.files.insert(old.clone(), known);
+        fs::write(drive.join("209710"), noisy(1024 * 1024, 9)).unwrap();
+        fs::write(a.root.join("film.mp4.crdownload"), b"half").unwrap();
+        fs::write(a.root.join("copied.mp4"), b"half").unwrap();
+        sync(&a, &mut sa);
+        sync(&b, &mut sb);
+        let junk: Vec<_> = (a.api.list_files().unwrap().files.into_iter())
+            .map(|f| f.path)
+            .filter(|p| p.contains(".tmp.driveupload") || p.contains("crdownload"))
+            .collect();
+        assert_eq!(junk, [old], "unfinished files reached the bucket");
+        assert!(!b.root.join(".tmp.driveupload").exists(), "pieces reached B");
+        assert!(drive.join("209684").exists() && drive.join("209710").exists());
+
+        // Both files are complete now: the whole files replace the halves.
+        fs::write(a.root.join("copied.mp4"), b"half and the rest").unwrap();
+        fs::write(a.root.join("film.mp4.crdownload"), b"the whole film").unwrap();
+        fs::rename(a.root.join("film.mp4.crdownload"), a.root.join("film.mp4")).unwrap();
+        sync(&a, &mut sa);
+        sync(&b, &mut sb);
+        assert_eq!(fs::read(b.root.join("copied.mp4")).unwrap(), b"half and the rest");
+        assert_eq!(fs::read(b.root.join("film.mp4")).unwrap(), b"the whole film");
 
         let _ = fs::remove_dir_all(&a.root);
         let _ = fs::remove_dir_all(&b.root);
