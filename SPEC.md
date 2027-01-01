@@ -63,7 +63,9 @@ Per path, the device remembers at last sync: object `etag`, local `size`, and lo
 | deleted | changed | download again |
 | changed | deleted | upload again |
 
-A folder whose last file was deleted or moved away on another device is removed too, with its emptied parents; a folder that still holds anything except OS junk stays, and so does the watch folder. Folders have no record of their own in the bucket, so a new empty folder appears on other devices only once it holds a file.
+Folders sync like files, in sync folders only. In the bucket a folder exists when a file is under it, or when it has an entry of its own: an empty object `{path}/`, which the desktop makes for a folder without files and deletes with the folder (`sync/files` lists them as `folders`; `src/sync/folders.rs`). The device remembers the folders that were on both sides. New, renamed, emptied and deleted folders follow on every device. A folder deleted elsewhere is removed here only when nothing but OS junk is left in it. With a server that sends no `folders`, a folder goes when its last file was deleted or moved away on another device.
+
+A big sync works in turns (10 s each for copies in the bucket, uploads and downloads), newest files first, and then looks for changes again. Renames, deletes and folders go before all transfers. A single big file is not interrupted.
 
 An empty listing after a non-empty sync never deletes local files; they upload again. Every approved device may create, edit, rename, and delete (no `can_delete_files`). Files added to the bucket manually sync to every device.
 

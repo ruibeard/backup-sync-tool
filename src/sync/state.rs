@@ -5,7 +5,7 @@
 //! changed since. No entry means the device has not seen the file yet.
 
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -16,6 +16,9 @@ pub struct SyncState {
     pub root: String,
     #[serde(default)]
     pub files: HashMap<String, Synced>,
+    /// Folders that were on both sides at the last sync.
+    #[serde(default)]
+    pub folders: BTreeSet<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

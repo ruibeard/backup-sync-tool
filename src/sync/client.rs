@@ -24,6 +24,9 @@ pub struct RemoteFile {
 #[derive(Debug, Clone)]
 pub struct Listing {
     pub files: Vec<RemoteFile>,
+    /// Folders with an entry of their own, so they exist without files.
+    /// `None`: a server that does not tell.
+    pub folders: Option<Vec<String>>,
     /// Backup folder: this device downloads only files uploaded on the site,
     /// and a file deleted here stays in the bucket.
     pub backup: bool,
@@ -113,6 +116,9 @@ impl SyncApiClient {
         let parsed = read_json(resp)?;
         Ok(Listing {
             files: parse_files(&parsed)?,
+            folders: parsed
+                .get("folders")
+                .and_then(|list| serde_json::from_value(list.clone()).ok()),
             backup: parsed.get("mode").and_then(|m| m.as_str()) == Some("backup"),
         })
     }

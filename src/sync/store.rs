@@ -192,6 +192,14 @@ impl FileStore {
         }
     }
 
+    /// Make the empty object that stands for a folder.
+    pub fn put_folder(&self, url: &str) -> Result<(), String> {
+        match self.agent.put(url).timeout(time_limit(0)).send_bytes(&[]) {
+            Ok(_) => Ok(()),
+            Err(e) => Err(map_ureq_err("folder PUT", e)),
+        }
+    }
+
     /// Delete one object. A missing object counts as deleted.
     pub fn delete(&self, url: &str) -> Result<(), String> {
         match self.agent.delete(url).timeout(time_limit(0)).call() {

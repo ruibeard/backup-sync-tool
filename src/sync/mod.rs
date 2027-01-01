@@ -10,6 +10,7 @@
 
 mod badges;
 mod client;
+mod folders;
 mod ignore;
 mod pool;
 mod state;
@@ -20,9 +21,10 @@ use crate::app::{Activity, AppCommand, Direction, EngineState, EngineStatus, Tra
 use crate::config::{self, Config};
 use crate::logs;
 use badges::Badges;
+use folders::{apply_folders, folders_differ, plan_folders, remove_emptied_folders, FolderPlan};
 use client::{ApiError, Method, MoveRequest, RemoteFile, SyncApiClient};
 use state::{state_path, SyncState, Synced};
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -33,6 +35,9 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 use store::{hash_file, FileStore, MAX_FILE_BYTES};
 use watch::FolderWatcher;
+
+/// The result of a file whose turn did not come this round.
+const LATER: &str = "later";
 
 /// Temp files (downloads in progress) end with this.
 const TEMP_SUFFIX: &str = ".bst-tmp";
@@ -85,6 +90,9 @@ const UNREADABLE_RESCAN: Duration = Duration::from_secs(300);
 const ERROR_BACKOFF: Duration = Duration::from_secs(5);
 /// Let writes settle after a file-system event before scanning.
 const FS_SETTLE: Duration = Duration::from_millis(500);
+/// How long one round works on copies, on uploads and on downloads before it
+/// looks for newer changes. A big sync then never holds up a small one.
+const TURN: Duration = Duration::from_secs(10);
 const TRANSFER_WORKERS: usize = 8;
 /// Files below `BIG_FILE_BYTES` (photos, documents) run 32 at a time:
 /// they spend most of their time waiting on the server, not on bandwidth.
@@ -328,6 +336,19 @@ struct Ctx<'a> {
     /// Folders and names the last scan could not read, and why. Nothing
     /// under them is touched on either side.
     unreadable: Mutex<BTreeMap<String, String>>,
+    /// The server tells which folders exist, so they sync by themselves.
+    folders_sync: AtomicBool,
+    /// Folders gone from the bucket that still hold something this app never
+    /// syncs: kept here, and no reason for another scan.
+    stuck_folders: Mutex<HashSet<String>>,
+    /// MD5 of files that wait for their turn, so each is read once.
+    hashes: Mutex<HashMap<String, (Local, String)>>,
+    /// Files and bytes done in earlier rounds of the same big sync.
+    carried: Mutex<(u64, u64)>,
+    /// When the running kind of work must make way for the next.
+    turn_ends: Mutex<Option<Instant>>,
+    /// How long a turn takes.
+    turn: Duration,
 }
 
 impl<'a> Ctx<'a> {
@@ -344,7 +365,30 @@ impl<'a> Ctx<'a> {
             move_failed: Mutex::default(),
             backup: AtomicBool::new(false),
             unreadable: Mutex::default(),
+            folders_sync: AtomicBool::new(false),
+            stuck_folders: Mutex::default(),
+            hashes: Mutex::default(),
+            carried: Mutex::default(),
+            turn_ends: Mutex::default(),
+            turn: TURN,
         }
+    }
+
+    /// Start a turn. A folder that is slow to list gets longer turns, so most
+    /// of the time still goes to moving files.
+    fn start_turn(&self, listing: Duration) {
+        *lock(&self.turn_ends) = Some(Instant::now() + self.turn.max(listing * 2));
+    }
+
+    fn turn_over(&self) -> bool {
+        lock(&self.turn_ends).is_some_and(|end| Instant::now() >= end)
+    }
+
+    /// The MD5 of a file, from the last read when the file did not change.
+    fn known_hash(&self, rel: &str, local: Local) -> Option<String> {
+        (lock(&self.hashes).get(rel))
+            .filter(|(at, _)| *at == local)
+            .map(|(_, md5)| md5.clone())
     }
 
     fn stopping(&self) -> bool {
@@ -358,6 +402,8 @@ struct Outcome {
     changed: bool,
     /// Some work failed; try again on the next loop.
     retry: bool,
+    /// The round's time was up with work left: go on with a new round.
+    more: bool,
     /// How long the bucket listing took.
     listing: Duration,
 }
@@ -415,6 +461,10 @@ fn run_loop(cfg: Config, stop: Arc<AtomicBool>, mut reporter: Reporter) {
                     }
                 }
                 reporter.folder_size(&state);
+                if outcome.more && !ctx.stopping() {
+                    dirty.store(true, Ordering::Release);
+                    continue;
+                }
                 reporter.state(EngineState::Idle);
                 outcome
             }
@@ -667,13 +717,23 @@ fn sync_round(
             "sync: sync folder: two-way"
         });
     }
+    // A backup folder keeps its own folders; an older server has none.
+    let markers: Option<BTreeSet<String>> = listing.folders.filter(|_| !listing.backup).map(|all| {
+        all.into_iter()
+            .filter(|f| !is_ignored_path(f) && !ignore.matches(f))
+            .collect()
+    });
+    ctx.folders_sync.store(markers.is_some(), Ordering::Release);
     let remote: HashMap<String, RemoteFile> = listing
         .files
         .into_iter()
         .filter(|f| !f.path.ends_with('/') && !is_ignored_path(&f.path) && !ignore.matches(&f.path))
         .map(|f| (f.path.clone(), f))
         .collect();
-    if !scan && !remote_differs(&remote, state, &lock(&ctx.unreadable)) {
+    let folders_differ = markers.as_ref().is_some_and(|markers| {
+        folders_differ(state, markers, &remote, &lock(&ctx.unreadable), &lock(&ctx.stuck_folders))
+    });
+    if !scan && !folders_differ && !remote_differs(&remote, state, &lock(&ctx.unreadable)) {
         return Ok(out);
     }
     // The listing worked: the server is reachable. Say so now, not after
@@ -681,12 +741,13 @@ fn sync_round(
     // When the window already shows "All synced", keep it: a re-scan after
     // a bucket change or our own download finds nothing most times. The
     // hashing and the transfers below show their own progress.
-    if !reporter.shows_idle() {
+    let carried = *lock(&ctx.carried);
+    if !reporter.shows_idle() && carried.0 == 0 {
         reporter.state(EngineState::Scanning);
     }
 
     let checked = badges::now_ms();
-    let Scan { mut files, mut unreadable, vanished } =
+    let Scan { mut files, mut folders, mut unreadable, vanished } =
         scan_files(&ctx.root).map_err(ApiError::Other)?;
     out.retry |= vanished;
     let mut skipped = HashSet::new();
@@ -695,6 +756,7 @@ fn sync_round(
         skipped.extend(ignored.map(str::to_string));
         ignored.is_none()
     });
+    folders.retain(|rel| !ignore.matches(rel));
     unreadable.retain(|rel, _| !ignore.matches(rel));
     skipped.extend(unreadable.keys().cloned());
     let known = std::mem::replace(&mut *lock(&ctx.unreadable), unreadable.clone());
@@ -705,6 +767,9 @@ fn sync_round(
         }
     }
     let mut plan = make_plan(ctx, state, &files, &remote, &mut out, &reporter.tx);
+    let folder_plan = markers.map(|markers| {
+        plan_folders(state, &folders, &markers, &files, &remote, &plan, &lock(&ctx.unreadable))
+    });
     skipped.extend(lock(&ctx.oversize_logged).iter().cloned());
     let pending = files
         .keys()
@@ -728,6 +793,11 @@ fn sync_round(
         + plan.remote_moves.len()
         + plan.local_moves.len()) as u64;
     if total_files == 0 {
+        *lock(&ctx.carried) = (0, 0);
+        lock(&ctx.hashes).clear();
+        if let Some(folders) = folder_plan {
+            apply_folders(ctx, state, folders, &mut out)?;
+        }
         return Ok(out);
     }
     // A move without a stored copy uploads: count its bytes up front, and
@@ -736,6 +806,11 @@ fn sync_round(
     let up_total = plan.uploads.iter().map(|u| u.local.size).sum::<u64>() + cloud_total;
     let down_total = plan.downloads.iter().map(|d| d.remote.size).sum::<u64>();
     let total_bytes = up_total + down_total;
+    let need_files = total_files;
+    let need_bytes = total_bytes;
+    // The window shows one sync, however many rounds it takes.
+    let total_files = total_files + carried.0;
+    let total_bytes = total_bytes + carried.1;
     let transfer = Transfer {
         total_files,
         total_bytes,
@@ -748,12 +823,12 @@ fn sync_round(
     };
     reporter.status(EngineStatus {
         state: EngineState::Syncing,
-        need_files: total_files,
-        need_bytes: total_bytes,
+        need_files,
+        need_bytes,
         transfer,
     });
 
-    ctx.files_done.store(0, Ordering::Relaxed);
+    ctx.files_done.store(carried.0, Ordering::Relaxed);
     ctx.up_skipped.store(0, Ordering::Relaxed);
     ctx.cloud_left.store(cloud_total, Ordering::Relaxed);
     let base = (ctx.store.bytes_sent(), ctx.store.bytes_received());
@@ -762,11 +837,18 @@ fn sync_round(
     let badges = Arc::clone(&reporter.badges);
     let result = thread::scope(|scope| {
         scope.spawn(|| progress_ticker(ctx, &tx, &badges, &finished, transfer, base));
-        let result = run_plan(ctx, state, &mut plan, reporter, &mut out);
+        let result = run_plan(ctx, state, &mut plan, folder_plan, reporter, &mut out);
         finished.store(true, Ordering::Release);
         result
     });
     badges.save(true);
+    *lock(&ctx.carried) = if out.more {
+        let bytes = ctx.store.bytes_sent() - base.0 + ctx.store.bytes_received() - base.1
+            + ctx.up_skipped.load(Ordering::Relaxed);
+        (ctx.files_done.load(Ordering::Relaxed), carried.1 + bytes)
+    } else {
+        (0, 0)
+    };
     result?;
     Ok(out)
 }
@@ -781,6 +863,7 @@ fn progress_ticker(
     base: (u64, u64),
 ) {
     let started = Instant::now();
+    let carried = lock(&ctx.carried).1;
     let mut samples: VecDeque<(Instant, u64)> = VecDeque::new();
     let mut up_samples: VecDeque<(Instant, u64)> = VecDeque::new();
     let mut down_samples: VecDeque<(Instant, u64)> = VecDeque::new();
@@ -811,7 +894,7 @@ fn progress_ticker(
         tx.send(AppCommand::EngineStatus(EngineStatus {
             state: EngineState::Syncing,
             need_files: transfer.total_files.saturating_sub(done),
-            need_bytes: transfer.total_bytes.saturating_sub(moved + skipped),
+            need_bytes: transfer.total_bytes.saturating_sub(carried + moved + skipped),
             transfer: Transfer {
                 rate_bps,
                 cloud_left,
@@ -847,6 +930,7 @@ fn run_plan(
     ctx: &Ctx,
     state: &mut SyncState,
     plan: &mut Plan,
+    folders: Option<FolderPlan>,
     reporter: &mut Reporter,
     out: &mut Outcome,
 ) -> Result<(), ApiError> {
@@ -854,19 +938,47 @@ fn run_plan(
     if ctx.stopping() {
         return Ok(());
     }
-    // Moves first: a failed one falls back to the transfers below.
+    // Renames, deletes and folders are quick and come first, so they never
+    // wait for a big copy. A move that fails falls back to the transfers.
     move_local_all(ctx, state, plan, reporter, out);
+    delete_local_all(ctx, state, &plan.local_deletes, reporter, out);
+    if ctx.stopping() {
+        return Ok(());
+    }
+    if let Some(folders) = folders {
+        apply_folders(ctx, state, folders, out)?;
+    }
+    delete_remote_all(ctx, state, &std::mem::take(&mut plan.remote_deletes), reporter, out)?;
+
+    // Newest first: what someone just changed goes before a big backlog.
+    plan.remote_moves
+        .sort_by_key(|m| (m.from.is_none(), std::cmp::Reverse(m.upload.local.mtime_ns)));
+    ctx.start_turn(out.listing);
     move_remote_all(ctx, state, plan, reporter, out)?;
     if ctx.stopping() {
         return Ok(());
     }
+    plan.uploads.sort_by_key(|u| std::cmp::Reverse(u.local.mtime_ns));
+    ctx.start_turn(out.listing);
     transfer_all(ctx, state, &plan.uploads, reporter, out)?;
     if ctx.stopping() {
         return Ok(());
     }
+    plan.downloads.sort_by(|a, b| b.remote.modified.cmp(&a.remote.modified));
+    ctx.start_turn(out.listing);
     transfer_all(ctx, state, &plan.downloads, reporter, out)?;
+    // Old keys of moves the server refused; their files are uploaded now.
+    delete_remote_all(ctx, state, &std::mem::take(&mut plan.remote_deletes), reporter, out)
+}
 
-    for group in plan.remote_deletes.chunks(BATCH_FILES) {
+fn delete_remote_all(
+    ctx: &Ctx,
+    state: &mut SyncState,
+    paths: &[String],
+    reporter: &Reporter,
+    out: &mut Outcome,
+) -> Result<(), ApiError> {
+    for group in paths.chunks(BATCH_FILES) {
         if ctx.stopping() {
             return Ok(());
         }
@@ -874,9 +986,18 @@ fn run_plan(
         ctx.files_done
             .fetch_add(group.len() as u64, Ordering::Relaxed);
     }
+    Ok(())
+}
 
+fn delete_local_all(
+    ctx: &Ctx,
+    state: &mut SyncState,
+    paths: &[String],
+    reporter: &Reporter,
+    out: &mut Outcome,
+) {
     let mut removed = Vec::new();
-    for rel in &plan.local_deletes {
+    for rel in paths {
         if ctx.stopping() {
             break;
         }
@@ -893,9 +1014,10 @@ fn run_plan(
         }
         ctx.files_done.fetch_add(1, Ordering::Relaxed);
     }
-    remove_emptied_folders(&ctx.root, &removed);
+    if !ctx.folders_sync.load(Ordering::Acquire) {
+        remove_emptied_folders(&ctx.root, &removed);
+    }
     reporter.finished(Direction::DeletedLocal, &removed);
-    Ok(())
 }
 
 /// Decide every path. Paths that only need a state update are applied here.
@@ -1002,13 +1124,18 @@ fn make_plan(
 
     // Hash the files that exist on both sides, in parallel, and show how far
     // the check is: on a big folder this is the slow part of a round.
-    let hash_jobs: Vec<(&String, u64)> = to_compare
+    let hash_jobs: Vec<(&String, u64, Option<String>)> = to_compare
         .iter()
         .map(|(rel, _)| (*rel, remote.get(*rel).map_or(0, |r| r.size)))
         .chain(candidates.iter().map(|(rel, size)| (rel, *size)))
+        .map(|(rel, size)| {
+            let known = Local::read(&files[rel]).ok().and_then(|at| ctx.known_hash(rel, at));
+            (rel, size, known)
+        })
         .collect();
-    let check_files = hash_jobs.len() as u64;
-    let check_bytes: u64 = hash_jobs.iter().map(|(_, size)| size).sum();
+    let to_read = || hash_jobs.iter().filter(|(_, _, known)| known.is_none());
+    let check_files = to_read().count() as u64;
+    let check_bytes: u64 = to_read().map(|(_, size, _)| size).sum();
     let checked_files = AtomicU64::new(0);
     let checked_bytes = AtomicU64::new(0);
     let hashed = AtomicBool::new(false);
@@ -1031,11 +1158,18 @@ fn make_plan(
                 }
             });
         }
-        let hashes = pool::parallel_map(&hash_jobs, HASH_WORKERS, |(rel, size)| {
+        let hashes = pool::parallel_map(&hash_jobs, HASH_WORKERS, |(rel, size, known)| {
+            if let Some(md5) = known {
+                return Ok(md5.clone());
+            }
             if ctx.stopping() {
                 return Err("stopped".to_string());
             }
+            let before = Local::read(&files[*rel]);
             let result = hash_file(&files[*rel]).map(|(md5, _)| md5);
+            if let (Ok(at), Ok(md5)) = (before, &result) {
+                lock(&ctx.hashes).insert(rel.to_string(), (at, md5.clone()));
+            }
             checked_files.fetch_add(1, Ordering::Relaxed);
             checked_bytes.fetch_add(*size, Ordering::Relaxed);
             result
@@ -1254,7 +1388,9 @@ fn move_local_all(
         }
         ctx.files_done.fetch_add(1, Ordering::Relaxed);
     }
-    remove_emptied_folders(&ctx.root, &left);
+    if !ctx.folders_sync.load(Ordering::Acquire) {
+        remove_emptied_folders(&ctx.root, &left);
+    }
     if !moved.is_empty() {
         logs::append(&format!(
             "sync: placed {} file(s) from local copies",
@@ -1311,8 +1447,16 @@ fn move_remote_all(
     let sizes: Vec<u64> = moves.iter().map(|m| m.upload.local.size).collect();
     let mut moved = Vec::new();
     let mut reused = 0usize;
-    for range in chunks_by(&sizes, MOVE_BATCH_FILES, MOVE_BATCH_BYTES) {
+    for (i, range) in chunks_by(&sizes, MOVE_BATCH_FILES, MOVE_BATCH_BYTES)
+        .into_iter()
+        .enumerate()
+    {
         if ctx.stopping() {
+            break;
+        }
+        // Every turn does at least one batch.
+        if i > 0 && ctx.turn_over() {
+            out.more = true;
             break;
         }
         let group = &moves[range];
@@ -1511,6 +1655,9 @@ fn transfer_all<J: Job>(
             if ctx.stopping() {
                 return Err("stopped".to_string());
             }
+            if i > 0 && ctx.turn_over() {
+                return Err(LATER.to_string());
+            }
             let path = file.rel().to_string();
             let result = file.run(ctx, reporter, &|| book.url(i));
             ctx.files_done.fetch_add(1, Ordering::Relaxed);
@@ -1539,6 +1686,7 @@ fn transfer_all<J: Job>(
                 done += 1;
             }
             Err(_) if ctx.stopping() => {}
+            Err(err) if err == LATER => out.more = true,
             Err(err) => {
                 logs::append(&format!("sync: {} {}: {err}", J::DIR.verb(false), file.rel()));
                 out.retry = true;
@@ -1746,6 +1894,7 @@ fn with_retries<T>(ctx: &Ctx, mut op: impl FnMut() -> Result<T, String>) -> Resu
 /// What a walk of the watch folder found, by path relative to it.
 struct Scan {
     files: HashMap<String, PathBuf>,
+    folders: BTreeSet<String>,
     /// Folders and names that could not be read, and why. The reason is
     /// empty for a folder deleted during the walk.
     unreadable: BTreeMap<String, String>,
@@ -1758,6 +1907,7 @@ struct Scan {
 fn scan_files(root: &Path) -> Result<Scan, String> {
     let mut scan = Scan {
         files: HashMap::new(),
+        folders: BTreeSet::new(),
         unreadable: BTreeMap::new(),
         vanished: false,
     };
@@ -1776,8 +1926,9 @@ fn scan_files(root: &Path) -> Result<Scan, String> {
         scan.unreadable.insert(display_rel(root, &dir), reason);
     }
     // A folder that failed half-way: leave out what was already seen.
-    let Scan { files, unreadable, .. } = &mut scan;
+    let Scan { files, folders, unreadable, .. } = &mut scan;
     files.retain(|rel, _| !under(rel, unreadable));
+    folders.retain(|rel| !under(rel, unreadable));
     Ok(scan)
 }
 
@@ -1798,7 +1949,10 @@ fn scan_dir(
             continue;
         }
         match normalize_rel_path(path.strip_prefix(root).unwrap_or(&path)) {
-            Ok(_) if ft.is_dir() => stack.push(path),
+            Ok(rel) if ft.is_dir() => {
+                scan.folders.insert(rel);
+                stack.push(path);
+            }
             Ok(rel) => {
                 scan.files.insert(rel, path);
             }
@@ -1874,54 +2028,6 @@ fn remove_local_file(root: &Path, rel: &str) -> Result<(), String> {
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(err) => Err(format!("remove {}: {err}", abs.display())),
     }
-}
-
-/// Files the system puts in a folder by itself. They don't keep it alive.
-const FOLDER_JUNK: &[&str] = &[".DS_Store", ".localized", "Icon\r", "Thumbs.db", "desktop.ini"];
-
-/// Remove the folders that held `gone` (files another device deleted or moved
-/// away) and have nothing left in them, deepest first. Never the watch folder.
-fn remove_emptied_folders(root: &Path, gone: &[String]) {
-    let mut folders: Vec<&str> = gone
-        .iter()
-        .flat_map(|rel| rel.match_indices('/').map(move |(i, _)| &rel[..i]))
-        .collect::<HashSet<_>>()
-        .into_iter()
-        .collect();
-    folders.sort_by_key(|rel| std::cmp::Reverse(rel.matches('/').count()));
-    let mut removed = 0u64;
-    for rel in folders {
-        let Ok(dir) = safe_join(root, rel) else { continue };
-        if dir != root && remove_folder_if_empty(&dir) {
-            removed += 1;
-        }
-    }
-    if removed > 0 {
-        logs::append(&format!("sync: removed {removed} emptied folder(s)"));
-    }
-}
-
-fn remove_folder_if_empty(dir: &Path) -> bool {
-    // A link to a folder elsewhere is not ours to remove.
-    if !fs::symlink_metadata(dir).is_ok_and(|meta| meta.is_dir()) {
-        return false;
-    }
-    let Ok(entries) = fs::read_dir(dir).and_then(|all| all.collect::<Result<Vec<_>, _>>()) else {
-        return false;
-    };
-    let junk = |entry: &fs::DirEntry| {
-        let name = entry.file_name();
-        entry.file_type().is_ok_and(|ft| ft.is_file())
-            && FOLDER_JUNK.iter().any(|n| name.to_string_lossy().eq_ignore_ascii_case(n))
-    };
-    if !entries.iter().all(junk) {
-        return false;
-    }
-    for entry in &entries {
-        let _ = fs::remove_file(entry.path());
-    }
-    // Fails, and keeps the folder, when a file arrived in the meantime.
-    fs::remove_dir(dir).is_ok()
 }
 
 fn safe_join(root: &Path, rel: &str) -> Result<PathBuf, String> {
@@ -2338,28 +2444,6 @@ mod tests {
         let _ = fs::remove_dir_all(root);
     }
 
-    #[test]
-    fn emptied_folders_go_and_used_ones_stay() {
-        let root = temp_root("emptied");
-        for dir in ["gone/deep/er", "kept/gone", "ignored", "untouched"] {
-            fs::create_dir_all(root.join(dir)).unwrap();
-        }
-        fs::write(root.join("gone/.DS_Store"), b"x").unwrap();
-        fs::write(root.join("gone/deep/Thumbs.db"), b"x").unwrap();
-        fs::write(root.join("kept/mine.txt"), b"x").unwrap();
-        fs::write(root.join("ignored/film.mp4.part"), b"x").unwrap();
-        let gone = ["gone/deep/er/a.txt", "gone/b.txt", "kept/gone/c.txt", "ignored/d.txt", "top.txt"];
-        remove_emptied_folders(&root, &gone.map(String::from));
-        assert!(!root.join("gone").exists());
-        assert!(!root.join("kept/gone").exists() && root.join("kept/mine.txt").exists());
-        assert!(root.join("ignored/film.mp4.part").exists());
-        // Empty, but sync never took a file out of it.
-        assert!(root.join("untouched").exists());
-        remove_emptied_folders(&root, &["a.txt".into()]);
-        assert!(root.exists());
-        let _ = fs::remove_dir_all(root);
-    }
-
     fn md5(n: u8) -> String {
         format!("{:032x}", n)
     }
@@ -2595,10 +2679,15 @@ mod tests {
             );
             (ctx, SyncState::default())
         };
-        let (a, mut sa) = device("A");
+        let (mut a, mut sa) = device("A");
         let (b, mut sb) = device("B");
         let mut sync = |ctx: &Ctx, st: &mut SyncState| {
-            let out = sync_round(ctx, st, true, &mut reporter).expect("sync");
+            let out = loop {
+                let out = sync_round(ctx, st, true, &mut reporter).expect("sync");
+                if !out.more {
+                    break out;
+                }
+            };
             let said: Vec<_> = rx
                 .try_iter()
                 .filter(|m| matches!(m, AppCommand::Activity(_)))
@@ -2606,8 +2695,9 @@ mod tests {
             assert!(!out.retry, "sync wanted a retry: {said:?}");
         };
         let same_tree = |x: &Path, y: &Path| {
-            let fx = scan_files(x).unwrap().files;
-            let fy = scan_files(y).unwrap().files;
+            let (Scan { files: fx, folders: dx, .. }, Scan { files: fy, folders: dy, .. }) =
+                (scan_files(x).unwrap(), scan_files(y).unwrap());
+            assert_eq!(dx, dy, "folders differ");
             let mut kx: Vec<_> = fx.keys().collect();
             let mut ky: Vec<_> = fy.keys().collect();
             kx.sort();
@@ -2803,6 +2893,65 @@ mod tests {
         sync(&b, &mut sb);
         same_tree(&a.root, &b.root);
         assert!(!b.root.join("moved").exists() && !b.root.join("docs").exists());
+
+        // Folders without files: made, nested, renamed, emptied and deleted,
+        // from both sides, and a quiet round leaves them alone.
+        fs::create_dir_all(a.root.join("new/inner")).unwrap();
+        fs::create_dir_all(a.root.join("plans")).unwrap();
+        fs::write(a.root.join("plans/only.txt"), b"only").unwrap();
+        sync(&a, &mut sa);
+        sync(&b, &mut sb);
+        same_tree(&a.root, &b.root);
+        assert!(b.root.join("new/inner").is_dir());
+        fs::rename(b.root.join("new"), b.root.join("renamed")).unwrap();
+        fs::remove_file(b.root.join("plans/only.txt")).unwrap();
+        sync(&b, &mut sb);
+        sync(&a, &mut sa);
+        same_tree(&a.root, &b.root);
+        assert!(a.root.join("renamed/inner").is_dir() && !a.root.join("new").exists());
+        assert!(a.root.join("plans").is_dir(), "a folder emptied on B left A");
+        for (ctx, st) in [(&a, &mut sa), (&b, &mut sb)] {
+            let saved = st.folders.clone();
+            sync(ctx, st);
+            assert_eq!(st.folders, saved);
+        }
+        fs::remove_dir(a.root.join("renamed/inner")).unwrap();
+        sync(&a, &mut sa);
+        sync(&b, &mut sb);
+        same_tree(&a.root, &b.root);
+        assert!(b.root.join("renamed").is_dir() && !b.root.join("renamed/inner").exists());
+        fs::remove_dir_all(b.root.join("renamed")).unwrap();
+        fs::remove_dir_all(b.root.join("plans")).unwrap();
+        sync(&b, &mut sb);
+        sync(&a, &mut sa);
+        same_tree(&a.root, &b.root);
+        assert!(!a.root.join("renamed").exists() && !a.root.join("plans").exists());
+
+        // A big sync makes way: what changes on A while it sends old files
+        // reaches B before the rest of them.
+        fs::create_dir_all(a.root.join("backlog")).unwrap();
+        let old = UNIX_EPOCH + Duration::from_secs(1_600_000_000);
+        for i in 0..3000 {
+            let path = a.root.join(format!("backlog/{i:04}.txt"));
+            fs::write(&path, format!("old {i}")).unwrap();
+            fs::File::options().write(true).open(&path).unwrap().set_modified(old).unwrap();
+        }
+        let mut turns = Reporter::new(Outbox::new(std::sync::mpsc::channel().0));
+        a.turn = Duration::from_millis(300);
+        let first = sync_round(&a, &mut sa, true, &mut turns).expect("sync");
+        assert!(first.more, "3000 files fitted in one short turn");
+        fs::write(a.root.join("urgent.txt"), b"now").unwrap();
+        fs::remove_file(a.root.join("empty.txt")).unwrap();
+        let second = sync_round(&a, &mut sa, true, &mut turns).expect("sync");
+        assert!(second.more);
+        sync_round(&b, &mut sb, true, &mut turns).expect("sync");
+        assert_eq!(fs::read(b.root.join("urgent.txt")).unwrap(), b"now");
+        assert!(!b.root.join("empty.txt").exists());
+        let here = fs::read_dir(b.root.join("backlog")).unwrap().count();
+        assert!(here < 3000, "B already had everything");
+        while sync_round(&a, &mut sa, true, &mut turns).expect("sync").more {}
+        while sync_round(&b, &mut sb, true, &mut turns).expect("sync").more {}
+        same_tree(&a.root, &b.root);
 
         // 7. Google Drive moves pieces of files through a folder in here, and
         // a browser is still downloading. None of it reaches the bucket or B.
