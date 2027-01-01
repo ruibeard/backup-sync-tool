@@ -62,6 +62,11 @@ pub struct Transfer {
     /// Upload and download bytes still to move.
     pub up_left: u64,
     pub down_left: u64,
+    /// Bytes the server still has to copy inside the store: counted in
+    /// `up_left` too, because a file without a stored copy uploads.
+    pub cloud_left: u64,
+    /// Speed of those copies, averaged over the round.
+    pub cloud_bps: u64,
     /// Upload and download speed, bytes per second.
     pub up_bps: u64,
     pub down_bps: u64,
@@ -334,11 +339,15 @@ impl AppSnapshot {
 
     /// "Upload 2.0 GB left · 5.1 MB/s   Download 10.3 GB left · 20.0 MB/s": bytes left
     /// and speed per direction. A direction with nothing to move is left out.
+    /// Files the server copies by itself are "Copying in the cloud", not an upload.
     pub fn direction_detail(&self) -> String {
         let t = self.transfer;
         let mut parts = Vec::new();
+        let up_left = t.up_left.saturating_sub(t.cloud_left);
+        let up_total = if t.cloud_left > 0 { up_left } else { t.up_total };
         for (name, total, left, bps) in [
-            ("Upload", t.up_total, t.up_left, t.up_bps),
+            ("Copying in the cloud:", t.cloud_left, t.cloud_left, t.cloud_bps),
+            ("Upload", up_total, up_left, t.up_bps),
             ("Download", t.down_total, t.down_left, t.down_bps),
         ] {
             if total == 0 {
@@ -818,6 +827,18 @@ mod tests {
         assert_eq!(state.need_files, 0);
         assert_eq!(state.need_bytes, 0);
         assert_eq!(state.synced_at, 0);
+    }
+
+    #[test]
+    fn cloud_copies_are_not_called_an_upload() {
+        let mib = 1024 * 1024;
+        let detail = |transfer| AppSnapshot { transfer, ..AppSnapshot::default() }.direction_detail();
+        let round = Transfer { up_total: 90 * mib, up_left: 70 * mib, ..Transfer::default() };
+        let all_cloud = Transfer { cloud_left: 70 * mib, cloud_bps: 2 * mib, ..round };
+        assert_eq!(detail(all_cloud), "Copying in the cloud: 70.0 MB left · 2.0 MB/s");
+        let both = Transfer { cloud_left: 50 * mib, ..round };
+        assert_eq!(detail(both), "Copying in the cloud: 50.0 MB left   Upload 20.0 MB left");
+        assert_eq!(detail(round), "Upload 70.0 MB left");
     }
 
     #[test]

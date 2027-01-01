@@ -318,6 +318,8 @@ struct Ctx<'a> {
     files_done: AtomicU64,
     /// Planned upload bytes a server-side copy made unnecessary this round.
     up_skipped: AtomicU64,
+    /// Bytes the server was not asked to copy yet this round.
+    cloud_left: AtomicU64,
     /// New paths whose server-side move failed or found no stored copy:
     /// they upload, and are not asked again until the app restarts.
     move_failed: Mutex<HashSet<String>>,
@@ -338,6 +340,7 @@ impl<'a> Ctx<'a> {
             stop,
             files_done: AtomicU64::new(0),
             up_skipped: AtomicU64::new(0),
+            cloud_left: AtomicU64::new(0),
             move_failed: Mutex::default(),
             backup: AtomicBool::new(false),
             unreadable: Mutex::default(),
@@ -729,12 +732,8 @@ fn sync_round(
     }
     // A move without a stored copy uploads: count its bytes up front, and
     // take them off again when the server copies the file.
-    let up_total = plan.uploads.iter().map(|u| u.local.size).sum::<u64>()
-        + plan
-            .remote_moves
-            .iter()
-            .map(|m| m.upload.local.size)
-            .sum::<u64>();
+    let cloud_total = plan.remote_moves.iter().map(|m| m.upload.local.size).sum::<u64>();
+    let up_total = plan.uploads.iter().map(|u| u.local.size).sum::<u64>() + cloud_total;
     let down_total = plan.downloads.iter().map(|d| d.remote.size).sum::<u64>();
     let total_bytes = up_total + down_total;
     let transfer = Transfer {
@@ -744,6 +743,7 @@ fn sync_round(
         down_total,
         up_left: up_total,
         down_left: down_total,
+        cloud_left: cloud_total,
         ..Transfer::default()
     };
     reporter.status(EngineStatus {
@@ -755,6 +755,7 @@ fn sync_round(
 
     ctx.files_done.store(0, Ordering::Relaxed);
     ctx.up_skipped.store(0, Ordering::Relaxed);
+    ctx.cloud_left.store(cloud_total, Ordering::Relaxed);
     let base = (ctx.store.bytes_sent(), ctx.store.bytes_received());
     let finished = AtomicBool::new(false);
     let tx = reporter.tx.clone();
@@ -779,6 +780,7 @@ fn progress_ticker(
     transfer: Transfer,
     base: (u64, u64),
 ) {
+    let started = Instant::now();
     let mut samples: VecDeque<(Instant, u64)> = VecDeque::new();
     let mut up_samples: VecDeque<(Instant, u64)> = VecDeque::new();
     let mut down_samples: VecDeque<(Instant, u64)> = VecDeque::new();
@@ -799,7 +801,11 @@ fn progress_ticker(
         }
         tx.send(AppCommand::FileProgress(ctx.store.file_progress()));
         badges.save(false);
-        let rate_bps = transfer_rate(&samples);
+        // The server answers per batch, so a short window would jump about.
+        let cloud_left = ctx.cloud_left.load(Ordering::Relaxed);
+        let cloud_bps = ((transfer.cloud_left - cloud_left) as f64
+            / now.duration_since(started).as_secs_f64().max(1.0)) as u64;
+        let rate_bps = if cloud_left > 0 { cloud_bps } else { transfer_rate(&samples) };
         let done = ctx.files_done.load(Ordering::Relaxed);
         let skipped = ctx.up_skipped.load(Ordering::Relaxed);
         tx.send(AppCommand::EngineStatus(EngineStatus {
@@ -808,6 +814,8 @@ fn progress_ticker(
             need_bytes: transfer.total_bytes.saturating_sub(moved + skipped),
             transfer: Transfer {
                 rate_bps,
+                cloud_left,
+                cloud_bps,
                 up_left: transfer.up_total.saturating_sub(sent + skipped),
                 down_left: transfer.down_total.saturating_sub(received),
                 up_bps: transfer_rate(&up_samples),
@@ -1319,7 +1327,10 @@ fn move_remote_all(
         for m in group {
             reporter.file(Direction::Moved, false, &m.upload.rel);
         }
-        let results = match ctx.api.move_files(&requests) {
+        let answer = ctx.api.move_files(&requests);
+        ctx.cloud_left
+            .fetch_sub(group.iter().map(|m| m.upload.local.size).sum(), Ordering::Relaxed);
+        let results = match answer {
             Ok(results) => results,
             Err(ApiError::Auth(err)) => return Err(ApiError::Auth(err)),
             Err(err) => {
