@@ -555,7 +555,8 @@ unsafe fn ensure_client_height(hwnd: HWND) -> bool {
         None,
         0,
         0,
-        WIN_W + dw,
+        // Keep the width the user chose.
+        (wr.right - wr.left).max(WIN_W + dw),
         needed + dh,
         SWP_NOMOVE | SWP_NOZORDER,
     )
@@ -626,6 +627,8 @@ unsafe fn layout_main(hwnd: HWND) {
         SWP_NOZORDER,
     )
     .ok();
+    // The times sit on the right: draw every row again at the new width.
+    let _ = InvalidateRect(activity_list_hwnd(hwnd), None, TRUE);
     layout_footer(hwnd, client_h);
 }
 
@@ -671,7 +674,7 @@ unsafe fn layout_footer(hwnd: HWND, client_h: i32) {
     y += row_h;
 
     let footer_y = y + 2;
-    let meta = footer_meta_layout(footer_y, (*st).hfont_link, "Rui Almeida");
+    let meta = footer_meta_layout(footer_y, (*st).inner_w, (*st).hfont_link, "Rui Almeida");
     position_footer_meta(hwnd, &meta, "Rui Almeida");
 
     let _ = InvalidateRect(hwnd, None, TRUE);

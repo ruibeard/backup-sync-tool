@@ -189,12 +189,11 @@ unsafe extern "system" fn wnd_proc(
                 );
                 let frame_w = wr_test.right - wr_test.left;
                 let frame_h = wr_test.bottom - wr_test.top;
-                // Lock width, set min height
+                // Free to grow both ways, never smaller than the layout needs
                 mmi.ptMinTrackSize = POINT {
                     x: frame_w,
                     y: frame_h,
                 };
-                mmi.ptMaxTrackSize.x = frame_w; // lock horizontal
             }
             LRESULT(0)
         }

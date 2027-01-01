@@ -2,9 +2,15 @@
 
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Mutex, MutexGuard};
 
-static CONFIG_SAVE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+/// Held while the file is read or replaced: Windows refuses to replace a file
+/// that another thread has open.
+static CONFIG_FILE_LOCK: Mutex<()> = Mutex::new(());
+
+fn lock_file() -> MutexGuard<'static, ()> {
+    CONFIG_FILE_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Config {
@@ -150,6 +156,7 @@ pub fn normalize_pair_api_base(raw: &str) -> Result<String, String> {
 }
 
 pub fn load() -> Config {
+    let _guard = lock_file();
     std::fs::read_to_string(config_path())
         .ok()
         .map(|data| from_json(&data))
@@ -166,10 +173,7 @@ fn from_json(data: &str) -> Config {
 }
 
 pub fn save(cfg: &Config) -> std::io::Result<()> {
-    let _guard = CONFIG_SAVE_LOCK
-        .get_or_init(|| Mutex::new(()))
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let _guard = lock_file();
     let data = serde_json::to_string_pretty(cfg).expect("serialise config");
     let path = config_path();
     if let Some(parent) = path.parent() {

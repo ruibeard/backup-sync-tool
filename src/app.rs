@@ -289,6 +289,8 @@ pub struct AppSnapshot {
     /// Activity lines, oldest first, each with the Unix time it arrived.
     pub activity: VecDeque<(u64, Activity)>,
     pub last_event_id: u64,
+    /// `last_event_id` when sync last stopped: what moved then moves no more.
+    pub stopped_at_event: u64,
     /// Incremented whenever activity is cleared (Disconnect, folder change, or Clear Activity).
     pub activity_epoch: u64,
     /// Unix time the folder was last seen fully in sync; 0 = not yet.
@@ -300,6 +302,16 @@ pub struct AppSnapshot {
 }
 
 impl AppSnapshot {
+    /// Activity lines from index `skip`, oldest first, without the files that
+    /// were still moving when sync stopped.
+    pub fn live_activity(&self, skip: usize) -> impl DoubleEndedIterator<Item = &(u64, Activity)> {
+        let since_stop = self.last_event_id.saturating_sub(self.stopped_at_event) as usize;
+        let first_running = self.activity.len().saturating_sub(since_stop);
+        (self.activity.iter().enumerate().skip(skip))
+            .filter(move |(i, (_, line))| *i >= first_running || line.is_finished())
+            .map(|(_, line)| line)
+    }
+
     /// The server line while connected; says when this is a backup folder.
     pub fn connected_label(&self) -> &'static str {
         if self.upload_only {
@@ -415,6 +427,7 @@ impl Default for AppSnapshot {
             file_pct: HashMap::new(),
             activity: VecDeque::new(),
             last_event_id: 0,
+            stopped_at_event: 0,
             activity_epoch: 0,
             synced_at: 0,
             folder_bytes: 0,
@@ -570,8 +583,10 @@ fn reduce(state: &mut AppSnapshot, command: AppCommand) {
         AppCommand::EngineStarting => {
             state.connection = ConnectionState::Connecting;
             state.work = WorkState::Scanning;
+            state.stopped_at_event = state.last_event_id;
         }
         AppCommand::Paused => {
+            state.stopped_at_event = state.last_event_id;
             state.work = WorkState::Idle;
             state.need_files = 0;
             state.need_bytes = 0;
@@ -803,6 +818,30 @@ mod tests {
         assert_eq!(state.need_files, 0);
         assert_eq!(state.need_bytes, 0);
         assert_eq!(state.synced_at, 0);
+    }
+
+    #[test]
+    fn a_stop_drops_the_files_that_were_still_moving() {
+        let moving = |path: &str| {
+            AppCommand::Activity(Activity::File {
+                dir: Direction::Down,
+                done: false,
+                path: path.into(),
+            })
+        };
+        let shown = |state: &AppSnapshot, skip| -> Vec<String> {
+            state.live_activity(skip).map(|(_, line)| line.to_string()).collect()
+        };
+        let mut state = AppSnapshot::default();
+        reduce(&mut state, uploaded("a.txt"));
+        reduce(&mut state, moving("b.txt"));
+        assert_eq!(shown(&state, 0), ["Uploaded a.txt", "Downloading b.txt"]);
+        reduce(&mut state, AppCommand::Paused);
+        assert_eq!(shown(&state, 0), ["Uploaded a.txt"]);
+        reduce(&mut state, AppCommand::EngineStarting);
+        reduce(&mut state, moving("c.txt"));
+        assert_eq!(shown(&state, 0), ["Uploaded a.txt", "Downloading c.txt"]);
+        assert_eq!(shown(&state, 1), ["Downloading c.txt"]);
     }
 
     #[test]

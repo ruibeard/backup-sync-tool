@@ -106,6 +106,7 @@ unsafe fn on_create(hwnd: HWND) {
         pair_id: 0,
         auth_failure_notified: false,
         last_event_id: 0,
+        stopped_at_event: 0,
         activity_epoch: 0,
         activity_rows: Vec::new(),
         activity_show_empty: true,
@@ -310,7 +311,7 @@ unsafe fn build_ui(
         y += row_h;
 
         let footer_y = y + 2;
-        let meta = footer_meta_layout(footer_y, hf_link, "Rui Almeida");
+        let meta = footer_meta_layout(footer_y, INNER_W, hf_link, "Rui Almeida");
         let ver_label = concat!("v", env!("CARGO_PKG_VERSION"));
 
         mklink(
@@ -623,14 +624,14 @@ unsafe fn font_text_width(hf: HFONT, text: &str) -> i32 {
     sz.cx.max(0) + 2
 }
 
-unsafe fn footer_meta_layout(footer_y: i32, hf_link: HFONT, slug: &str) -> FooterMetaLayout {
+unsafe fn footer_meta_layout(footer_y: i32, inner_w: i32, hf_link: HFONT, slug: &str) -> FooterMetaLayout {
     let version_x = M;
     let ver_label = concat!("v", env!("CARGO_PKG_VERSION"));
     let version_w = font_text_width(hf_link, ver_label);
     let github_x = version_x + version_w + META_ICON_GAP;
     let slug_w = font_text_width(hf_link, slug) + 16;
-    let author_w = slug_w.max(120).min(INNER_W / 2);
-    let author_x = M + INNER_W - author_w;
+    let author_w = slug_w.max(120).min(inner_w / 2);
+    let author_x = M + inner_w - author_w;
     let update_x = github_x + GITHUB_BTN_SIZE + META_ICON_GAP;
     let footer_btn_y = footer_y + (LBL_H - ACTION_BTN_H) / 2;
     FooterMetaLayout {

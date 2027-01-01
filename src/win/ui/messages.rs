@@ -28,6 +28,13 @@ unsafe fn on_app_snapshot(hwnd: HWND, lp: LPARAM) -> LRESULT {
             UiSyncState::Idle if snapshot.folder_missing => "Watch folder not found".into(),
             UiSyncState::Idle => "Offline, retrying...".into(),
         };
+        // Sync stopped: nothing in the list moves any more.
+        let stopped = snapshot.stopped_at_event != st.stopped_at_event;
+        if stopped {
+            st.stopped_at_event = snapshot.stopped_at_event;
+            st.activity_rows.retain(|row| row.at.is_some());
+            st.activity_show_empty = st.activity_rows.is_empty();
+        }
         let cleared = snapshot.activity_epoch != st.activity_epoch;
         if cleared {
             st.activity_epoch = snapshot.activity_epoch;
@@ -40,9 +47,9 @@ unsafe fn on_app_snapshot(hwnd: HWND, lp: LPARAM) -> LRESULT {
         // Every line added since the last snapshot, oldest first.
         let fresh = snapshot.last_event_id.saturating_sub(st.last_event_id) as usize;
         let skip = snapshot.activity.len().saturating_sub(fresh);
-        let activity: Vec<(u64, Activity)> = snapshot.activity.iter().skip(skip).cloned().collect();
+        let activity: Vec<(u64, Activity)> = snapshot.live_activity(skip).cloned().collect();
         st.last_event_id = st.last_event_id.max(snapshot.last_event_id);
-        (cleared, activity)
+        (cleared || stopped, activity)
     };
     for (at, line) in &new_activity.1 {
         insert_activity_row(stmut(hwnd), activity_row(line, *at));

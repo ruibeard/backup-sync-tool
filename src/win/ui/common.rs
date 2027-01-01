@@ -585,6 +585,7 @@ struct WndState {
     pair_id: u64,
     auth_failure_notified: bool,
     last_event_id: u64,
+    stopped_at_event: u64,
     activity_epoch: u64,
     activity_rows: Vec<ActivityRow>,
     activity_show_empty: bool,
