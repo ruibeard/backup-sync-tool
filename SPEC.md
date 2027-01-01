@@ -155,7 +155,7 @@ Authenticated with `Authorization: Bearer <device_token>` (`throttle:sync`, 600 
 
 Engine behavior:
 1. Starts on launch (if paired and not paused), after pair approval, and after saving a watch folder.
-2. FS watcher wakes the loop immediately (0.5 s settle); idle remote poll every 4 s in sync folders and 60 s in backup folders (slower when the listing itself is slow, 120 s at most); quiet rounds stop after `GET /api/sync/files`.
+2. FS watcher wakes the loop immediately (0.5 s settle); idle remote poll every 4 s in sync folders and 60 s in backup folders (slower when the listing itself is slow, 120 s at most); quiet rounds stop after `GET /api/sync/files`. Pause, Disconnect and a folder change stop the engine without blocking the window; the next engine starts once the stopped one has ended.
 3. Batches ≤200 files / 256 MB. Parallel workers: **32** for small files, for big files (≥`BIG_FILE_BYTES`) **2** (each download uses ranged parallel GET); the activity list shows the percent of each moving file and keeps those rows on top; **4** streaming MD5 hash workers.
 4. Downloads stream to `.{name}.bst-tmp`, verify size + MD5, then atomically rename; files modified mid-transfer retry next round. A folder that can't be read is shown and skipped, and nothing in it counts as deleted.
 

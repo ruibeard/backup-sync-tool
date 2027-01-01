@@ -122,8 +122,34 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+/// Held while an engine runs. A new engine waits here until the one before it
+/// has ended, so two never work on the same folder.
+static RUNNING: Mutex<()> = Mutex::new(());
+
+/// Status messages to the app, until the engine is stopped. A stopped engine
+/// may still finish a request; the window must not hear from it any more.
+#[derive(Clone)]
+struct Outbox(Arc<Mutex<Option<Sender<AppCommand>>>>);
+
+impl Outbox {
+    fn new(tx: Sender<AppCommand>) -> Self {
+        Self(Arc::new(Mutex::new(Some(tx))))
+    }
+
+    fn send(&self, command: AppCommand) {
+        if let Some(tx) = &*lock(&self.0) {
+            let _ = tx.send(command);
+        }
+    }
+
+    fn close(&self) {
+        lock(&self.0).take();
+    }
+}
+
 pub struct SyncEngine {
     stop: Arc<AtomicBool>,
+    outbox: Outbox,
     handle: Option<JoinHandle<()>>,
 }
 
@@ -157,27 +183,42 @@ impl SyncEngine {
         }
         let stop = Arc::new(AtomicBool::new(false));
         let stop_thread = Arc::clone(&stop);
+        let outbox = Outbox::new(status);
+        let reporter = Reporter::new(outbox.clone());
         let handle = thread::Builder::new()
             .name("file-sync".into())
-            .spawn(move || run_loop(cfg, stop_thread, Reporter::new(status)))
+            .spawn(move || {
+                let _running = lock(&RUNNING);
+                if stop_thread.load(Ordering::Acquire) {
+                    return;
+                }
+                let device_uuid = cfg.device_uuid.clone();
+                run_loop(cfg, stop_thread, reporter);
+                // Disconnected while the last round ended: it saved the state again.
+                if config::load().device_uuid != device_uuid {
+                    remove_state(&device_uuid);
+                }
+            })
             .map_err(|e| format!("Could not start sync thread: {e}"))?;
         Ok(Self {
             stop,
+            outbox,
             handle: Some(handle),
         })
     }
 
+    /// Stop without waiting: a request or a folder scan under way can take
+    /// minutes, and this runs on the window's thread.
     pub fn stop(mut self) {
-        self.stop.store(true, Ordering::Release);
-        if let Some(handle) = self.handle.take() {
-            let _ = handle.join();
-        }
+        self.handle = None;
     }
 }
 
+/// Dropped without `stop` (the app quits): wait, so the last round is saved.
 impl Drop for SyncEngine {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
+        self.outbox.close();
         if let Some(handle) = self.handle.take() {
             let _ = handle.join();
         }
@@ -186,7 +227,7 @@ impl Drop for SyncEngine {
 
 /// Sends engine status to the shared app controller (both UIs render it).
 struct Reporter {
-    tx: Sender<AppCommand>,
+    tx: Outbox,
     last: Option<EngineStatus>,
     last_size: Option<(u64, u64)>,
     last_upload_only: Option<bool>,
@@ -194,7 +235,7 @@ struct Reporter {
 }
 
 impl Reporter {
-    fn new(tx: Sender<AppCommand>) -> Self {
+    fn new(tx: Outbox) -> Self {
         Self {
             tx,
             last: None,
@@ -211,7 +252,7 @@ impl Reporter {
 
     fn status(&mut self, next: EngineStatus) {
         if self.last.replace(next) != Some(next) {
-            let _ = self.tx.send(AppCommand::EngineStatus(next));
+            self.tx.send(AppCommand::EngineStatus(next));
         }
     }
 
@@ -222,7 +263,7 @@ impl Reporter {
 
     /// One activity line. Safe to call from transfer workers.
     fn line(&self, activity: Activity) {
-        let _ = self.tx.send(AppCommand::Activity(activity));
+        self.tx.send(AppCommand::Activity(activity));
     }
 
     fn file(&self, dir: Direction, done: bool, path: &str) {
@@ -246,7 +287,7 @@ impl Reporter {
             return;
         }
         self.last_size = Some(size);
-        let _ = self.tx.send(AppCommand::FolderSize {
+        self.tx.send(AppCommand::FolderSize {
             files: size.0,
             bytes: size.1,
         });
@@ -255,14 +296,14 @@ impl Reporter {
     /// Whether this is a backup folder, sent only when it changes.
     fn upload_only(&mut self, on: bool) {
         if self.last_upload_only.replace(on) != Some(on) {
-            let _ = self.tx.send(AppCommand::UploadOnly(on));
+            self.tx.send(AppCommand::UploadOnly(on));
         }
     }
 
     /// The pairing does not work any more.
     fn failed(&mut self) {
         self.last = None;
-        let _ = self.tx.send(AppCommand::EngineFailed);
+        self.tx.send(AppCommand::EngineFailed);
     }
 }
 
@@ -732,7 +773,7 @@ fn sync_round(
 /// Sends live progress (files and bytes left, speed) until `finished`.
 fn progress_ticker(
     ctx: &Ctx,
-    tx: &Sender<AppCommand>,
+    tx: &Outbox,
     badges: &Badges,
     finished: &AtomicBool,
     transfer: Transfer,
@@ -756,12 +797,12 @@ fn progress_ticker(
                 q.pop_front();
             }
         }
-        let _ = tx.send(AppCommand::FileProgress(ctx.store.file_progress()));
+        tx.send(AppCommand::FileProgress(ctx.store.file_progress()));
         badges.save(false);
         let rate_bps = transfer_rate(&samples);
         let done = ctx.files_done.load(Ordering::Relaxed);
         let skipped = ctx.up_skipped.load(Ordering::Relaxed);
-        let _ = tx.send(AppCommand::EngineStatus(EngineStatus {
+        tx.send(AppCommand::EngineStatus(EngineStatus {
             state: EngineState::Syncing,
             need_files: transfer.total_files.saturating_sub(done),
             need_bytes: transfer.total_bytes.saturating_sub(moved + skipped),
@@ -801,6 +842,10 @@ fn run_plan(
     reporter: &mut Reporter,
     out: &mut Outcome,
 ) -> Result<(), ApiError> {
+    // Stopped during the scan: start nothing new.
+    if ctx.stopping() {
+        return Ok(());
+    }
     // Moves first: a failed one falls back to the transfers below.
     move_local_all(ctx, state, plan, reporter, out);
     move_remote_all(ctx, state, plan, reporter, out)?;
@@ -824,6 +869,9 @@ fn run_plan(
 
     let mut removed = Vec::new();
     for rel in &plan.local_deletes {
+        if ctx.stopping() {
+            break;
+        }
         match remove_local_file(&ctx.root, rel) {
             Ok(()) => {
                 state.files.remove(rel);
@@ -848,7 +896,7 @@ fn make_plan(
     files: &HashMap<String, PathBuf>,
     remote: &HashMap<String, RemoteFile>,
     out: &mut Outcome,
-    tx: &Sender<AppCommand>,
+    tx: &Outbox,
 ) -> Plan {
     let backup = ctx.backup.load(Ordering::Acquire);
     let mut paths: Vec<String> = files
@@ -958,7 +1006,7 @@ fn make_plan(
     let hashes = thread::scope(|scope| {
         if check_files > 0 {
             scope.spawn(|| loop {
-                let _ = tx.send(AppCommand::EngineStatus(EngineStatus {
+                tx.send(AppCommand::EngineStatus(EngineStatus {
                     state: EngineState::Scanning,
                     transfer: Transfer {
                         check_files,
@@ -2129,7 +2177,7 @@ mod tests {
         let files = scan_files(&root).unwrap().files;
         let (tx, _rx) = std::sync::mpsc::channel();
         let mut out = Outcome::default();
-        let plan = make_plan(&ctx, &mut state, &files, &remote_map, &mut out, &tx);
+        let plan = make_plan(&ctx, &mut state, &files, &remote_map, &mut out, &Outbox::new(tx));
         let uploads: Vec<_> = plan.uploads.iter().map(|u| u.rel.as_str()).collect();
         assert_eq!(uploads, ["new.txt"]);
         assert!(plan.downloads.is_empty() && plan.local_deletes.is_empty());
@@ -2355,7 +2403,7 @@ mod tests {
     fn backup_folder_e2e() {
         let env = |k: &str| std::env::var(k).unwrap_or_else(|_| panic!("{k} not set"));
         let (tx, rx) = std::sync::mpsc::channel::<AppCommand>();
-        let mut reporter = Reporter::new(tx);
+        let mut reporter = Reporter::new(Outbox::new(tx));
         let stop = AtomicBool::new(false);
         let ctx = Ctx::new(
             temp_root("e2e-backup"),
@@ -2450,7 +2498,7 @@ mod tests {
     fn two_device_sync_e2e() {
         let env = |k: &str| std::env::var(k).unwrap_or_else(|_| panic!("{k} not set"));
         let (tx, rx) = std::sync::mpsc::channel::<AppCommand>();
-        let mut reporter = Reporter::new(tx);
+        let mut reporter = Reporter::new(Outbox::new(tx));
         let stop = AtomicBool::new(false);
         let device = |tag: &str| {
             let root = temp_root(&format!("e2e-{tag}"));
@@ -2698,7 +2746,7 @@ mod tests {
     #[test]
     fn missing_watch_folder_fails_round() {
         let (tx, _rx) = std::sync::mpsc::channel();
-        let mut reporter = Reporter::new(tx);
+        let mut reporter = Reporter::new(Outbox::new(tx));
         let stop = AtomicBool::new(false);
         let missing = std::env::temp_dir().join(format!(
             "bst-missing-watch-folder-{}",
@@ -2771,6 +2819,51 @@ mod revoke_tests {
         config::clear_pairing(&mut cfg).unwrap();
         assert!(started.elapsed() < Duration::from_secs(2));
         assert!(!config::is_paired(&config::load()));
+    }
+
+    /// Stop runs on the window's thread: it must not wait for the server, and
+    /// the next engine must wait for the stopped one.
+    #[test]
+    fn stop_does_not_wait_and_engines_never_overlap() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let accept = |wait: Duration| {
+            let until = Instant::now() + wait;
+            loop {
+                match listener.accept() {
+                    Ok((stream, _)) => return Some(stream),
+                    Err(_) if Instant::now() > until => return None,
+                    Err(_) => std::thread::sleep(Duration::from_millis(20)),
+                }
+            }
+        };
+        let (mut cfg, _guard) = paired(&format!("http://{}", listener.local_addr().unwrap()));
+        let root = std::env::temp_dir().join(format!("bst-stop-{}", std::process::id()));
+        fs::create_dir_all(&root).unwrap();
+        cfg.watch_folder = root.display().to_string();
+
+        let (tx, status) = std::sync::mpsc::channel();
+        let first = super::SyncEngine::start(cfg.clone(), tx).unwrap();
+        // The first engine now waits for an answer that does not come.
+        let silent = accept(Duration::from_secs(10)).expect("first engine lists the bucket");
+        let started = Instant::now();
+        first.stop();
+        assert!(started.elapsed() < Duration::from_secs(1), "stop waited");
+        while status.try_recv().is_ok() {}
+        assert_eq!(
+            status.try_recv().err(),
+            Some(std::sync::mpsc::TryRecvError::Disconnected),
+            "a stopped engine can still send status"
+        );
+
+        let (tx, _status) = std::sync::mpsc::channel();
+        let second = super::SyncEngine::start(cfg.clone(), tx).unwrap();
+        assert!(accept(Duration::from_secs(1)).is_none(), "two engines ran at once");
+        drop(silent);
+        assert!(accept(Duration::from_secs(10)).is_some(), "second engine did not start");
+        second.stop();
+        crate::secret::remove_device_token(&cfg.device_token_enc);
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

@@ -44,11 +44,11 @@ unsafe fn on_app_snapshot(hwnd: HWND, lp: LPARAM) -> LRESULT {
         st.last_event_id = st.last_event_id.max(snapshot.last_event_id);
         (cleared, activity)
     };
-    if new_activity.0 && new_activity.1.is_empty() {
-        refresh_activity_listbox(hwnd);
-    }
     for (at, line) in &new_activity.1 {
-        apply_activity_log(hwnd, *at, line);
+        insert_activity_row(stmut(hwnd), activity_row(line, *at));
+    }
+    if new_activity.0 || !new_activity.1.is_empty() {
+        refresh_activity_listbox(hwnd);
     }
     apply_file_progress(hwnd, &snapshot.file_pct);
     if state == UiSyncState::Checking || state == UiSyncState::Syncing {

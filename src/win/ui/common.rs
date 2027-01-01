@@ -487,6 +487,8 @@ const INNER_W: i32 = WIN_W - M * 2; // usable inner width
 /// The list keeps the last 24 hours, up to this many rows.
 const MAX_ACTIVITY_ROWS: usize = crate::activity_log::MAX_ROWS;
 const ACTIVITY_KEEP_SECS: u64 = crate::activity_log::KEEP_SECS;
+/// Least time between two updates of the window from the sync engine.
+const UI_REFRESH: std::time::Duration = std::time::Duration::from_millis(250);
 const ACTIVITY_ROW_H_DONE: i32 = 30;
 const ACTIVITY_ROW_H_ACTIVE: i32 = 40;
 const ACTIVITY_PAD_LEFT: i32 = 12;

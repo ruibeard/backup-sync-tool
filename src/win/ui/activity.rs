@@ -45,17 +45,33 @@ unsafe fn activity_list_hwnd(hwnd: HWND) -> HWND {
     GetDlgItem(hwnd, IDC_ACTIVITY_LIST as i32)
 }
 
+/// Match the list box to the rows. It only holds a count and heights (the rows
+/// draw themselves), so change what differs: filling it again is slow with
+/// thousands of rows, and scrolls back to the top.
 unsafe fn refresh_activity_listbox(hwnd: HWND) {
-    let st = stmut(hwnd);
     let hlb = activity_list_hwnd(hwnd);
-    SendMessageW(hlb, LB_RESETCONTENT, WPARAM(0), LPARAM(0));
-    if st.activity_rows.is_empty() && st.activity_show_empty {
+    let heights: Vec<i32> = {
+        let st = stmut(hwnd);
+        if st.activity_rows.is_empty() && st.activity_show_empty {
+            vec![MIN_ACTIVITY_LIST_H]
+        } else {
+            st.activity_rows.iter().map(activity_row_height).collect()
+        }
+    };
+    let held = SendMessageW(hlb, LB_GETCOUNT, WPARAM(0), LPARAM(0)).0.max(0) as usize;
+    for last in (heights.len()..held).rev() {
+        SendMessageW(hlb, LB_DELETESTRING, WPARAM(last), LPARAM(0));
+    }
+    for _ in held..heights.len() {
         SendMessageW(hlb, LB_ADDSTRING, WPARAM(0), LPARAM(0));
-    } else {
-        for _ in &st.activity_rows {
-            SendMessageW(hlb, LB_ADDSTRING, WPARAM(0), LPARAM(0));
+    }
+    for (i, height) in heights.iter().enumerate() {
+        if SendMessageW(hlb, LB_GETITEMHEIGHT, WPARAM(i), LPARAM(0)).0 != *height as isize {
+            SendMessageW(hlb, LB_SETITEMHEIGHT, WPARAM(i), LPARAM(*height as isize));
         }
     }
+    // The rows moved: the selected number is another file now.
+    SendMessageW(hlb, LB_SETCURSEL, WPARAM(usize::MAX), LPARAM(0));
     let _ = InvalidateRect(hlb, None, TRUE);
 }
 
@@ -99,12 +115,6 @@ unsafe fn apply_file_progress(hwnd: HWND, pct: &std::collections::HashMap<String
     } else if changed {
         let _ = InvalidateRect(activity_list_hwnd(hwnd), None, FALSE);
     }
-}
-
-unsafe fn apply_activity_log(hwnd: HWND, at: u64, activity: &Activity) {
-    let row = activity_row(activity, at);
-    insert_activity_row(stmut(hwnd), row);
-    refresh_activity_listbox(hwnd);
 }
 
 unsafe fn on_measure_item(hwnd: HWND, lp: LPARAM) -> LRESULT {

@@ -39,8 +39,12 @@ unsafe fn on_create(hwnd: HWND) {
     let (app_controller, app_events) = crate::app::AppController::start(initial_app);
     let app_hwnd = hwnd.0 as isize;
     std::thread::spawn(move || {
-        for snapshot in app_events {
-            post_boxed(app_hwnd, WM_APP_APP_SNAPSHOT, 0, snapshot);
+        // A first sync changes the state hundreds of times a second. Show the
+        // newest one a few times a second, or the window has no time for input.
+        while let Ok(snapshot) = app_events.recv() {
+            let newest = app_events.try_iter().last().unwrap_or(snapshot);
+            post_boxed(app_hwnd, WM_APP_APP_SNAPSHOT, 0, newest);
+            std::thread::sleep(UI_REFRESH);
         }
     });
 
