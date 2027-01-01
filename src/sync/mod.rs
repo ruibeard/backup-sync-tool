@@ -10,9 +10,12 @@
 
 mod badges;
 mod client;
+mod engine;
 mod folders;
 mod ignore;
+mod index;
 mod pool;
+mod queue;
 mod state;
 mod store;
 mod watch;
@@ -21,23 +24,19 @@ use crate::app::{Activity, AppCommand, Direction, EngineState, EngineStatus, Tra
 use crate::config::{self, Config};
 use crate::logs;
 use badges::Badges;
-use folders::{apply_folders, folders_differ, plan_folders, remove_emptied_folders, FolderPlan};
-use client::{ApiError, Method, MoveRequest, RemoteFile, SyncApiClient};
+use client::{ApiError, Method, RemoteFile, SyncApiClient};
+use index::Files;
 use state::{state_path, SyncState, Synced};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs;
-use std::ops::Range;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::Sender;
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 use store::{hash_file, FileStore, MAX_FILE_BYTES};
-use watch::FolderWatcher;
-
-/// The result of a file whose turn did not come this round.
-const LATER: &str = "later";
 
 /// Temp files (downloads in progress) end with this.
 const TEMP_SUFFIX: &str = ".bst-tmp";
@@ -88,26 +87,17 @@ const MAX_POLL: Duration = Duration::from_secs(120);
 /// How often folders that can't be read are tried again.
 const UNREADABLE_RESCAN: Duration = Duration::from_secs(300);
 const ERROR_BACKOFF: Duration = Duration::from_secs(5);
-/// Let writes settle after a file-system event before scanning.
-const FS_SETTLE: Duration = Duration::from_millis(500);
-/// How long one round works on copies, on uploads and on downloads before it
-/// looks for newer changes. A big sync then never holds up a small one.
-const TURN: Duration = Duration::from_secs(10);
 const TRANSFER_WORKERS: usize = 8;
-/// Files below `BIG_FILE_BYTES` (photos, documents) run 32 at a time:
+/// Files below `store::RANGED_MIN_BYTES` (photos, documents) run 32 at a time:
 /// they spend most of their time waiting on the server, not on bandwidth.
 const SMALL_WORKERS: usize = 32;
 /// Big files (videos, models, archives) run 2 at a time: they share one
 /// line and each already moves in parallel parts, so each file finishes
 /// sooner and an interruption loses at most two.
 const BIG_WORKERS: usize = 2;
-const BIG_FILE_BYTES: u64 = store::RANGED_MIN_BYTES;
 const HASH_WORKERS: usize = 4;
 /// Files per signing request (server cap is 500).
 const BATCH_FILES: usize = 200;
-/// Soft cap on bytes per batch. URLs are signed per batch, just before use,
-/// so they stay fresh on slow links.
-const BATCH_BYTES: u64 = 256 * 1024 * 1024;
 /// One `sync/move` call: the server copies these inside the store. The
 /// byte cap keeps each call well under proxy timeouts.
 const MOVE_BATCH_FILES: usize = 100;
@@ -159,6 +149,8 @@ pub struct SyncEngine {
     stop: Arc<AtomicBool>,
     outbox: Outbox,
     handle: Option<JoinHandle<()>>,
+    /// Closed once the state is saved.
+    saved: Receiver<()>,
 }
 
 /// Remove the per-device last-synced state file (called on disconnect).
@@ -193,6 +185,7 @@ impl SyncEngine {
         let stop_thread = Arc::clone(&stop);
         let outbox = Outbox::new(status);
         let reporter = Reporter::new(outbox.clone());
+        let (saving, saved) = mpsc::channel();
         let handle = thread::Builder::new()
             .name("file-sync".into())
             .spawn(move || {
@@ -201,7 +194,7 @@ impl SyncEngine {
                     return;
                 }
                 let device_uuid = cfg.device_uuid.clone();
-                run_loop(cfg, stop_thread, reporter);
+                run_loop(cfg, stop_thread, reporter, saving);
                 // Disconnected while the last round ended: it saved the state again.
                 if config::load().device_uuid != device_uuid {
                     remove_state(&device_uuid);
@@ -212,6 +205,7 @@ impl SyncEngine {
             stop,
             outbox,
             handle: Some(handle),
+            saved,
         })
     }
 
@@ -222,13 +216,14 @@ impl SyncEngine {
     }
 }
 
-/// Dropped without `stop` (the app quits): wait, so the last round is saved.
+/// Dropped without `stop` (the app quits): wait until the state is saved, not
+/// until every request has its answer.
 impl Drop for SyncEngine {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
         self.outbox.close();
-        if let Some(handle) = self.handle.take() {
-            let _ = handle.join();
+        if self.handle.take().is_some() {
+            let _ = self.saved.recv();
         }
     }
 }
@@ -251,6 +246,11 @@ impl Reporter {
             last_upload_only: None,
             badges: Arc::default(),
         }
+    }
+
+    /// For the workers: activity lines and file marks, no status.
+    fn for_workers(&self) -> Self {
+        Self { badges: Arc::clone(&self.badges), ..Self::new(self.tx.clone()) }
     }
 
     /// True when the window last showed "All synced".
@@ -322,36 +322,19 @@ struct Ctx<'a> {
     /// Paths already logged as too large, so scans do not repeat the line.
     oversize_logged: Mutex<HashSet<String>>,
     stop: &'a AtomicBool,
-    /// Files finished in the current round (for live progress).
-    files_done: AtomicU64,
-    /// Planned upload bytes a server-side copy made unnecessary this round.
-    up_skipped: AtomicU64,
-    /// Bytes the server was not asked to copy yet this round.
-    cloud_left: AtomicU64,
     /// New paths whose server-side move failed or found no stored copy:
     /// they upload, and are not asked again until the app restarts.
     move_failed: Mutex<HashSet<String>>,
+    /// New paths that could not be placed from a file here: they download.
+    copy_failed: Mutex<HashSet<String>>,
     /// Renames the server refused, old path to new path: the old object stays
     /// until the file is uploaded under its new path.
     held_deletes: Mutex<HashMap<String, String>>,
-    /// The folder's mode from the last listing.
-    backup: AtomicBool,
-    /// Folders and names the last scan could not read, and why. Nothing
-    /// under them is touched on either side.
-    unreadable: Mutex<BTreeMap<String, String>>,
-    /// The server tells which folders exist, so they sync by themselves.
-    folders_sync: AtomicBool,
     /// Folders gone from the bucket that still hold something this app never
-    /// syncs: kept here, and no reason for another scan.
+    /// syncs: kept here, and no reason for another plan.
     stuck_folders: Mutex<HashSet<String>>,
     /// MD5 of files that wait for their turn, so each is read once.
     hashes: Mutex<HashMap<String, (Local, String)>>,
-    /// Files and bytes done in earlier rounds of the same big sync.
-    carried: Mutex<(u64, u64)>,
-    /// When the running kind of work must make way for the next.
-    turn_ends: Mutex<Option<Instant>>,
-    /// How long a turn takes.
-    turn: Duration,
 }
 
 impl<'a> Ctx<'a> {
@@ -362,30 +345,12 @@ impl<'a> Ctx<'a> {
             store,
             oversize_logged: Mutex::default(),
             stop,
-            files_done: AtomicU64::new(0),
-            up_skipped: AtomicU64::new(0),
-            cloud_left: AtomicU64::new(0),
             move_failed: Mutex::default(),
+            copy_failed: Mutex::default(),
             held_deletes: Mutex::default(),
-            backup: AtomicBool::new(false),
-            unreadable: Mutex::default(),
-            folders_sync: AtomicBool::new(false),
             stuck_folders: Mutex::default(),
             hashes: Mutex::default(),
-            carried: Mutex::default(),
-            turn_ends: Mutex::default(),
-            turn: TURN,
         }
-    }
-
-    /// Start a turn. A folder that is slow to list gets longer turns, so most
-    /// of the time still goes to moving files.
-    fn start_turn(&self, listing: Duration) {
-        *lock(&self.turn_ends) = Some(Instant::now() + self.turn.max(listing * 2));
-    }
-
-    fn turn_over(&self) -> bool {
-        lock(&self.turn_ends).is_some_and(|end| Instant::now() >= end)
     }
 
     /// The MD5 of a file, from the last read when the file did not change.
@@ -400,26 +365,14 @@ impl<'a> Ctx<'a> {
     }
 }
 
-#[derive(Default)]
-struct Outcome {
-    /// Local state changed and must be saved.
-    changed: bool,
-    /// Some work failed; try again on the next loop.
-    retry: bool,
-    /// The round's time was up with work left: go on with a new round.
-    more: bool,
-    /// How long the bucket listing took.
-    listing: Duration,
-}
-
 /// The wait before the next listing. A slow listing (a big folder) is asked
-/// for less often, so listing takes at most about a tenth of the time.
+/// for less often, so listing takes at most about a quarter of the time.
 fn poll_wait(backup: bool, listing: Duration) -> Duration {
     let base = if backup { BACKUP_POLL } else { SYNC_POLL };
-    base.max(listing * 10).min(MAX_POLL)
+    base.max(listing * 3).min(MAX_POLL)
 }
 
-fn run_loop(cfg: Config, stop: Arc<AtomicBool>, mut reporter: Reporter) {
+fn run_loop(cfg: Config, stop: Arc<AtomicBool>, mut reporter: Reporter, saving: Sender<()>) {
     let device_token = match crate::secret::decrypt(&cfg.device_token_enc) {
         Ok(v) => v,
         Err(err) => {
@@ -441,66 +394,22 @@ fn run_loop(cfg: Config, stop: Arc<AtomicBool>, mut reporter: Reporter) {
     remove_stale_temps(&ctx.root);
     let mut state = SyncState::load_for(&state_path, &ctx.root.to_string_lossy());
     reporter.badges.clear_unless(&state.root);
-    let dirty = Arc::new(AtomicBool::new(true));
-    let _watcher = FolderWatcher::start(&ctx.root, Arc::clone(&dirty));
     reporter.folder_size(&state);
-    let mut last_scan = Instant::now();
-
-    while !ctx.stopping() {
-        if dirty.load(Ordering::Acquire) {
-            sleep_interruptible(&stop, None, FS_SETTLE);
+    let mut saving = Some(saving);
+    let mut save = |state: &SyncState| {
+        if let Err(err) = state.save(&state_path) {
+            logs::append(&format!("sync: state save failed: {err}"));
         }
-        // A file-system event forces a local scan; a quiet poll scans only
-        // when the bucket listing differs from the last sync.
-        let scan = dirty.swap(false, Ordering::AcqRel)
-            || (last_scan.elapsed() >= UNREADABLE_RESCAN && !lock(&ctx.unreadable).is_empty());
-        if scan {
-            last_scan = Instant::now();
+        // The last save: the app may quit now.
+        if stop.load(Ordering::Acquire) {
+            saving.take();
         }
-        let outcome = match sync_round(&ctx, &mut state, scan, &mut reporter) {
-            Ok(outcome) => {
-                if outcome.changed {
-                    if let Err(err) = state.save(&state_path) {
-                        logs::append(&format!("sync: state save failed: {err}"));
-                    }
-                }
-                reporter.folder_size(&state);
-                if outcome.more && !ctx.stopping() {
-                    dirty.store(true, Ordering::Release);
-                    continue;
-                }
-                reporter.state(EngineState::Idle);
-                outcome
-            }
-            Err(ApiError::Auth(err)) => {
-                logs::append(&format!("sync: auth error: {err}"));
-                let _ = state.save(&state_path);
-                badges::clear();
-                reporter.failed();
-                return;
-            }
-            Err(err) => {
-                logs::append(&format!("sync: round failed: {err}"));
-                reporter.state(if fs::read_dir(&ctx.root).is_err() {
-                    EngineState::MissingFolder
-                } else {
-                    EngineState::Offline
-                });
-                dirty.store(true, Ordering::Release);
-                sleep_interruptible(&stop, None, ERROR_BACKOFF);
-                continue;
-            }
-        };
-        // Wake at once on FS events; otherwise list the bucket again. Work
-        // that failed is tried again after a short wait, never in a tight loop.
-        let backup = ctx.backup.load(Ordering::Acquire);
-        let wait = poll_wait(backup && !outcome.retry, outcome.listing);
-        sleep_interruptible(&stop, Some(&dirty), wait);
-        if outcome.retry {
-            dirty.store(true, Ordering::Release);
-        }
+    };
+    if let Err(err) = engine::run(&ctx, &mut state, &mut reporter, false, &mut save) {
+        logs::append(&format!("sync: auth error: {err}"));
+        badges::clear();
+        reporter.failed();
     }
-    let _ = state.save(&state_path);
 }
 
 /// Local file facts taken during the scan.
@@ -649,7 +558,7 @@ fn under(rel: &str, unreadable: &BTreeMap<String, String>) -> bool {
             || rel.match_indices('/').any(|(i, _)| unreadable.contains_key(&rel[..i])))
 }
 
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 struct Upload {
     rel: String,
     abs: PathBuf,
@@ -693,230 +602,8 @@ struct Plan {
     local_deletes: Vec<String>,
     remote_moves: Vec<RemoteMove>,
     local_moves: Vec<LocalMove>,
-}
-
-fn sync_round(
-    ctx: &Ctx,
-    state: &mut SyncState,
-    scan: bool,
-    reporter: &mut Reporter,
-) -> Result<Outcome, ApiError> {
-    let mut out = Outcome::default();
-    if !ctx.root.is_dir() {
-        return Err(ApiError::Other("watch folder not found".into()));
-    }
-    let ignore = ignore::Ignore::load(&ctx.root);
-    // Ignored paths drop out of the state too, so they are never deleted.
-    let before = state.files.len();
-    state.files.retain(|rel, _| !ignore.matches(rel));
-    out.changed |= state.files.len() != before;
-    let asked = Instant::now();
-    let listing = ctx.api.list_files()?;
-    out.listing = asked.elapsed();
-    reporter.upload_only(listing.backup);
-    if ctx.backup.swap(listing.backup, Ordering::AcqRel) != listing.backup {
-        logs::append(if listing.backup {
-            "sync: backup folder: only site uploads come down, deletes stay in the bucket"
-        } else {
-            "sync: sync folder: two-way"
-        });
-    }
-    // A backup folder keeps its own folders; an older server has none.
-    let markers: Option<BTreeSet<String>> = listing.folders.filter(|_| !listing.backup).map(|all| {
-        all.into_iter()
-            .filter(|f| !is_ignored_path(f) && !ignore.matches(f))
-            .collect()
-    });
-    ctx.folders_sync.store(markers.is_some(), Ordering::Release);
-    let remote: HashMap<String, RemoteFile> = listing
-        .files
-        .into_iter()
-        .filter(|f| !f.path.ends_with('/') && !is_ignored_path(&f.path) && !ignore.matches(&f.path))
-        .map(|f| (f.path.clone(), f))
-        .collect();
-    let folders_differ = markers.as_ref().is_some_and(|markers| {
-        folders_differ(state, markers, &remote, &lock(&ctx.unreadable), &lock(&ctx.stuck_folders))
-    });
-    if !scan && !folders_differ && !remote_differs(&remote, state, &lock(&ctx.unreadable)) {
-        return Ok(out);
-    }
-    // The listing worked: the server is reachable. Say so now, not after
-    // the scan and the hashing, which can take minutes on a big folder.
-    // When the window already shows "All synced", keep it: a re-scan after
-    // a bucket change or our own download finds nothing most times. The
-    // hashing and the transfers below show their own progress.
-    let carried = *lock(&ctx.carried);
-    if !reporter.shows_idle() && carried.0 == 0 {
-        reporter.state(EngineState::Scanning);
-    }
-
-    let checked = badges::now_ms();
-    let Scan { mut files, mut folders, mut unreadable, vanished } =
-        scan_files(&ctx.root).map_err(ApiError::Other)?;
-    out.retry |= vanished;
-    let mut skipped = HashSet::new();
-    files.retain(|rel, _| {
-        let ignored = ignore.matched(rel);
-        skipped.extend(ignored.map(str::to_string));
-        ignored.is_none()
-    });
-    folders.retain(|rel| !ignore.matches(rel));
-    unreadable.retain(|rel, _| !ignore.matches(rel));
-    skipped.extend(unreadable.keys().cloned());
-    let known = std::mem::replace(&mut *lock(&ctx.unreadable), unreadable.clone());
-    for (path, reason) in unreadable {
-        if !reason.is_empty() && !known.contains_key(&path) {
-            logs::append(&format!("sync: skip {path}: {reason}"));
-            reporter.line(Activity::Failed { path, reason });
-        }
-    }
-    let mut plan = make_plan(ctx, state, &files, &remote, &mut out, &reporter.tx);
-    let folder_plan = markers.map(|markers| {
-        plan_folders(state, &folders, &markers, &files, &remote, &plan, &lock(&ctx.unreadable))
-    });
-    skipped.extend(lock(&ctx.oversize_logged).iter().cloned());
-    let pending = files
-        .keys()
-        .filter(|rel| !state.files.contains_key(*rel) && !skipped.contains(*rel))
-        .chain(plan.uploads.iter().map(|u| &u.rel))
-        .chain(plan.downloads.iter().map(|d| &d.rel))
-        .chain(plan.remote_moves.iter().map(|m| &m.upload.rel))
-        .chain(plan.local_moves.iter().map(|m| &m.download.rel))
-        .cloned()
-        .collect();
-    reporter
-        .badges
-        .planned(state.root.clone(), checked, pending, skipped);
-    // The hashing above reports past the reporter: send the next status
-    // even when it equals the last one the reporter sent.
-    reporter.last = None;
-    let total_files = (plan.uploads.len()
-        + plan.downloads.len()
-        + plan.remote_deletes.len()
-        + plan.local_deletes.len()
-        + plan.remote_moves.len()
-        + plan.local_moves.len()) as u64;
-    if total_files == 0 {
-        *lock(&ctx.carried) = (0, 0);
-        lock(&ctx.hashes).clear();
-        if let Some(folders) = folder_plan {
-            apply_folders(ctx, state, folders, &mut out)?;
-        }
-        return Ok(out);
-    }
-    // A move without a stored copy uploads: count its bytes up front, and
-    // take them off again when the server copies the file.
-    let cloud_total = plan.remote_moves.iter().map(|m| m.upload.local.size).sum::<u64>();
-    let up_total = plan.uploads.iter().map(|u| u.local.size).sum::<u64>() + cloud_total;
-    let down_total = plan.downloads.iter().map(|d| d.remote.size).sum::<u64>();
-    let total_bytes = up_total + down_total;
-    let need_files = total_files;
-    let need_bytes = total_bytes;
-    // The window shows one sync, however many rounds it takes.
-    let total_files = total_files + carried.0;
-    let total_bytes = total_bytes + carried.1;
-    let transfer = Transfer {
-        total_files,
-        total_bytes,
-        up_total,
-        down_total,
-        up_left: up_total,
-        down_left: down_total,
-        cloud_left: cloud_total,
-        ..Transfer::default()
-    };
-    reporter.status(EngineStatus {
-        state: EngineState::Syncing,
-        need_files,
-        need_bytes,
-        transfer,
-    });
-
-    ctx.files_done.store(carried.0, Ordering::Relaxed);
-    ctx.up_skipped.store(0, Ordering::Relaxed);
-    ctx.cloud_left.store(cloud_total, Ordering::Relaxed);
-    let base = (ctx.store.bytes_sent(), ctx.store.bytes_received());
-    let finished = AtomicBool::new(false);
-    let tx = reporter.tx.clone();
-    let badges = Arc::clone(&reporter.badges);
-    let result = thread::scope(|scope| {
-        scope.spawn(|| progress_ticker(ctx, &tx, &badges, &finished, transfer, base));
-        let result = run_plan(ctx, state, &mut plan, folder_plan, reporter, &mut out);
-        finished.store(true, Ordering::Release);
-        result
-    });
-    badges.save(true);
-    *lock(&ctx.carried) = if out.more {
-        let bytes = ctx.store.bytes_sent() - base.0 + ctx.store.bytes_received() - base.1
-            + ctx.up_skipped.load(Ordering::Relaxed);
-        (ctx.files_done.load(Ordering::Relaxed), carried.1 + bytes)
-    } else {
-        (0, 0)
-    };
-    result?;
-    Ok(out)
-}
-
-/// Sends live progress (files and bytes left, speed) until `finished`.
-fn progress_ticker(
-    ctx: &Ctx,
-    tx: &Outbox,
-    badges: &Badges,
-    finished: &AtomicBool,
-    transfer: Transfer,
-    base: (u64, u64),
-) {
-    let started = Instant::now();
-    let carried = lock(&ctx.carried).1;
-    let mut samples: VecDeque<(Instant, u64)> = VecDeque::new();
-    let mut up_samples: VecDeque<(Instant, u64)> = VecDeque::new();
-    let mut down_samples: VecDeque<(Instant, u64)> = VecDeque::new();
-    while tick(ctx, finished) {
-        let now = Instant::now();
-        let sent = ctx.store.bytes_sent().saturating_sub(base.0);
-        let received = ctx.store.bytes_received().saturating_sub(base.1);
-        let moved = sent + received;
-        for (q, v) in [
-            (&mut samples, moved),
-            (&mut up_samples, sent),
-            (&mut down_samples, received),
-        ] {
-            q.push_back((now, v));
-            while q.len() > 2 && now.duration_since(q[0].0) > RATE_WINDOW {
-                q.pop_front();
-            }
-        }
-        tx.send(AppCommand::FileProgress(ctx.store.file_progress()));
-        badges.save(false);
-        // The server answers per batch, so a short window would jump about.
-        let cloud_left = ctx.cloud_left.load(Ordering::Relaxed);
-        let cloud_bps = ((transfer.cloud_left - cloud_left) as f64
-            / now.duration_since(started).as_secs_f64().max(1.0)) as u64;
-        let rate_bps = if cloud_left > 0 { cloud_bps } else { transfer_rate(&samples) };
-        let done = ctx.files_done.load(Ordering::Relaxed);
-        let skipped = ctx.up_skipped.load(Ordering::Relaxed);
-        tx.send(AppCommand::EngineStatus(EngineStatus {
-            state: EngineState::Syncing,
-            need_files: transfer.total_files.saturating_sub(done),
-            need_bytes: transfer.total_bytes.saturating_sub(carried + moved + skipped),
-            transfer: Transfer {
-                rate_bps,
-                cloud_left,
-                cloud_bps,
-                up_left: transfer.up_total.saturating_sub(sent + skipped),
-                down_left: transfer.down_total.saturating_sub(received),
-                up_bps: transfer_rate(&up_samples),
-                down_bps: transfer_rate(&down_samples),
-                ..transfer
-            },
-        }));
-    }
-}
-
-/// Wait one progress tick. False when the work ended or the engine stops.
-fn tick(ctx: &Ctx, ended: &AtomicBool) -> bool {
-    sleep_interruptible(ctx.stop, Some(ended), PROGRESS_TICK);
-    !ended.load(Ordering::Acquire) && !ctx.stopping()
+    /// Files to read first: what to do with them depends on their MD5.
+    to_hash: Vec<String>,
 }
 
 /// Bytes per second between the oldest and newest sample.
@@ -930,189 +617,90 @@ fn transfer_rate(samples: &VecDeque<(Instant, u64)>) -> u64 {
     }
 }
 
-fn run_plan(
-    ctx: &Ctx,
-    state: &mut SyncState,
-    plan: &mut Plan,
-    folders: Option<FolderPlan>,
-    reporter: &mut Reporter,
-    out: &mut Outcome,
-) -> Result<(), ApiError> {
-    // Stopped during the scan: start nothing new.
-    if ctx.stopping() {
-        return Ok(());
+/// Keep an object in the bucket while its file still waits to go up under a
+/// new path: the bucket always holds one of them.
+fn hold_deletes(plan: &mut Plan, busy: &HashSet<String>, held: &mut HashMap<String, String>) {
+    if held.is_empty() {
+        return;
     }
-    // Renames, deletes and folders are quick and come first, so they never
-    // wait for a big copy. A move that fails falls back to the transfers.
-    move_local_all(ctx, state, plan, reporter, out);
-    delete_local_all(ctx, state, &plan.local_deletes, reporter, out);
-    if ctx.stopping() {
-        return Ok(());
-    }
-    if let Some(folders) = folders {
-        apply_folders(ctx, state, folders, out)?;
-    }
-    let (now, held) = split_held(std::mem::take(&mut plan.remote_deletes), &plan.uploads, ctx);
-    plan.remote_deletes = held;
-    delete_remote_all(ctx, state, &now, reporter, out)?;
-
-    // Newest first: what someone just changed goes before a big backlog.
-    plan.remote_moves
-        .sort_by_key(|m| (m.from.is_none(), std::cmp::Reverse(m.upload.local.mtime_ns)));
-    ctx.start_turn(out.listing);
-    move_remote_all(ctx, state, plan, reporter, out)?;
-    if ctx.stopping() {
-        return Ok(());
-    }
-    plan.uploads.sort_by_key(|u| std::cmp::Reverse(u.local.mtime_ns));
-    ctx.start_turn(out.listing);
-    transfer_all(ctx, state, &plan.uploads, reporter, out)?;
-    if ctx.stopping() {
-        return Ok(());
-    }
-    plan.downloads.sort_by(|a, b| b.remote.modified.cmp(&a.remote.modified));
-    ctx.start_turn(out.listing);
-    transfer_all(ctx, state, &plan.downloads, reporter, out)?;
-    // Old keys of moves the server refused, where the new file is up now.
-    let waiting: Vec<Upload> = (plan.uploads.iter())
-        .filter(|u| !is_uploaded(state, u))
-        .cloned()
-        .collect();
-    let (now, held) = split_held(std::mem::take(&mut plan.remote_deletes), &waiting, ctx);
-    out.retry |= !held.is_empty();
-    delete_remote_all(ctx, state, &now, reporter, out)
+    let waiting: HashSet<&String> =
+        plan.uploads.iter().map(|u| &u.rel).chain(&plan.to_hash).chain(busy).collect();
+    held.retain(|_, to| waiting.contains(to));
+    plan.remote_deletes.retain(|from| !held.contains_key(from));
 }
 
-fn is_uploaded(state: &SyncState, upload: &Upload) -> bool {
-    (state.files.get(&upload.rel))
-        .is_some_and(|t| t.size == upload.local.size && t.mtime_ns == upload.local.mtime_ns)
-}
-
-/// Split deletes in the bucket: those to do now, and those whose file still
-/// waits in `uploads` under its new path. The bucket always keeps one of them.
-fn split_held(deletes: Vec<String>, uploads: &[Upload], ctx: &Ctx) -> (Vec<String>, Vec<String>) {
-    let mut held_deletes = lock(&ctx.held_deletes);
-    let waiting: HashSet<&String> = uploads.iter().map(|u| &u.rel).collect();
-    let (held, now): (Vec<_>, Vec<_>) = (deletes.into_iter())
-        .partition(|from| held_deletes.get(from).is_some_and(|to| waiting.contains(to)));
-    for from in &now {
-        held_deletes.remove(from);
-    }
-    (now, held)
-}
-
-fn delete_remote_all(
-    ctx: &Ctx,
-    state: &mut SyncState,
-    paths: &[String],
-    reporter: &Reporter,
-    out: &mut Outcome,
-) -> Result<(), ApiError> {
-    for group in paths.chunks(BATCH_FILES) {
-        if ctx.stopping() {
-            return Ok(());
-        }
-        delete_remote_batch(ctx, state, group, reporter, out)?;
-        ctx.files_done
-            .fetch_add(group.len() as u64, Ordering::Relaxed);
-    }
-    Ok(())
-}
-
-fn delete_local_all(
-    ctx: &Ctx,
-    state: &mut SyncState,
-    paths: &[String],
-    reporter: &Reporter,
-    out: &mut Outcome,
-) {
-    let mut removed = Vec::new();
+/// Delete files here that were deleted elsewhere. Returns the deleted ones,
+/// and the ones that stay for now.
+fn delete_local_all(ctx: &Ctx, state: &mut SyncState, paths: &[String]) -> (Vec<String>, Vec<String>) {
+    let (mut removed, mut kept) = (Vec::new(), Vec::new());
     for rel in paths {
-        if ctx.stopping() {
-            break;
-        }
         // Edited since the plan was made: not the file that was deleted
-        // elsewhere. The next round sees the edit and uploads it.
+        // elsewhere. The next plan sees the edit and uploads it.
         let now = safe_join(&ctx.root, rel).and_then(|abs| Local::read(&abs));
         let edited = now.is_ok_and(|now| {
             (state.files.get(rel))
                 .is_none_or(|tip| (tip.size, tip.mtime_ns) != (now.size, now.mtime_ns))
         });
-        if edited {
-            logs::append(&format!("sync: keep {rel}: changed while it was being deleted"));
-            out.retry = true;
-            continue;
-        }
-        match remove_local_file(&ctx.root, rel) {
+        let result = if edited {
+            Err("changed while it was being deleted".to_string())
+        } else {
+            remove_local_file(&ctx.root, rel)
+        };
+        match result {
             Ok(()) => {
                 state.files.remove(rel);
                 removed.push(rel.clone());
-                out.changed = true;
             }
             Err(err) => {
-                logs::append(&format!("sync: remove {rel} failed: {err}"));
-                out.retry = true;
+                logs::append(&format!("sync: keep {rel}: {err}"));
+                kept.push(rel.clone());
             }
         }
-        ctx.files_done.fetch_add(1, Ordering::Relaxed);
     }
-    if !ctx.folders_sync.load(Ordering::Acquire) {
-        remove_emptied_folders(&ctx.root, &removed);
-    }
-    reporter.finished(Direction::DeletedLocal, &removed);
+    (removed, kept)
 }
 
 /// Decide every path. Paths that only need a state update are applied here.
+#[allow(clippy::too_many_arguments)]
 fn make_plan(
     ctx: &Ctx,
     state: &mut SyncState,
-    files: &HashMap<String, PathBuf>,
+    files: &Files,
     remote: &HashMap<String, RemoteFile>,
-    out: &mut Outcome,
-    tx: &Outbox,
+    unreadable: &BTreeMap<String, String>,
+    busy: &HashSet<String>,
+    backup: bool,
+    noted: &mut bool,
 ) -> Plan {
-    let backup = ctx.backup.load(Ordering::Acquire);
-    let mut paths: Vec<String> = files
+    let paths: BTreeSet<String> = files
         .keys()
         .chain(remote.keys())
         .chain(state.files.keys())
         .cloned()
-        .collect::<HashSet<_>>()
-        .into_iter()
         .collect();
-    paths.sort();
     let keep_local = remote.is_empty() && !state.files.is_empty();
 
     let mut plan = Plan::default();
-    let mut to_compare = Vec::new();
     // Files this device holds unchanged, by bucket ETag: a new bucket file
     // with the same bytes is placed from them instead of downloaded.
     let mut sources: HashMap<String, Vec<(String, Local, bool)>> = HashMap::new();
-    let unreadable = lock(&ctx.unreadable);
-    for rel in &paths {
-        // Not seen is not the same as deleted.
-        if under(rel, &unreadable) {
+    for rel in paths {
+        // A worker has it. And not seen is not the same as deleted.
+        if busy.contains(&rel) || under(&rel, unreadable) {
             continue;
         }
-        let abs = files.get(rel);
-        let local = match abs.map(|abs| Local::read(abs)) {
-            None => None,
-            Some(Ok(local)) if local.size > MAX_FILE_BYTES => {
-                if lock(&ctx.oversize_logged).insert(rel.clone()) {
-                    logs::append(&format!("sync: skip {rel}: larger than 5 GiB"));
-                }
-                continue;
+        let found = files.get(&rel);
+        let local = found.map(|found| found.local);
+        if local.is_some_and(|local| local.size > MAX_FILE_BYTES) {
+            if lock(&ctx.oversize_logged).insert(rel.clone()) {
+                logs::append(&format!("sync: skip {rel}: larger than 5 GiB"));
             }
-            Some(Ok(local)) => Some(local),
-            Some(Err(_)) => {
-                out.retry = true;
-                continue;
-            }
-        };
-        let tip = state.files.get(rel);
-        let mut decision = decide(tip, local, remote.get(rel), keep_local);
+            continue;
+        }
+        let tip = state.files.get(&rel);
+        let mut decision = decide(tip, local, remote.get(&rel), keep_local);
         if backup {
-            decision = backup_only(decision, newly_sent(tip, remote.get(rel)));
+            decision = backup_only(decision, newly_sent(tip, remote.get(&rel)));
         }
         if let (Some(t), Some(l), Decision::Skip | Decision::DeleteLocal) = (tip, local, decision) {
             if is_md5_etag(&t.etag) && t.size > 0 {
@@ -1123,141 +711,91 @@ fn make_plan(
                     .push((rel.clone(), l, rename));
             }
         }
+        let upload = |rel: String| {
+            found.map(|found| Upload { rel, abs: found.abs.clone(), local: found.local })
+        };
         match decision {
             Decision::Skip => {}
-            Decision::Upload => plan.uploads.push(Upload {
-                rel: rel.clone(),
-                abs: abs.cloned().unwrap_or_default(),
-                local: local.unwrap_or(Local {
-                    size: 0,
-                    mtime_ns: 0,
-                }),
-            }),
+            Decision::Upload => plan.uploads.extend(upload(rel)),
             Decision::Download => plan.downloads.push(Download {
-                rel: rel.clone(),
-                remote: remote[rel].clone(),
+                remote: remote[&rel].clone(),
+                rel,
                 local,
                 keep_loser: false,
             }),
-            Decision::DeleteRemote => plan.remote_deletes.push(rel.clone()),
-            Decision::DeleteLocal => plan.local_deletes.push(rel.clone()),
+            Decision::DeleteRemote => plan.remote_deletes.push(rel),
+            Decision::DeleteLocal => plan.local_deletes.push(rel),
             Decision::Record => {
-                let r = &remote[rel];
-                let noted = local
+                let r = &remote[&rel];
+                let note = local
                     .unwrap_or(Local { size: r.size, mtime_ns: 0 })
                     .received(r);
-                if state.files.get(rel) != Some(&noted) {
-                    state.files.insert(rel.clone(), noted);
-                    out.changed = true;
+                if tip != Some(&note) {
+                    state.files.insert(rel, note);
+                    *noted = true;
                 }
             }
             Decision::Forget => {
-                state.files.remove(rel);
-                out.changed = true;
+                state.files.remove(&rel);
+                *noted = true;
             }
-            Decision::Compare(different) => to_compare.push((rel, different)),
+            Decision::Compare(different) => {
+                let (Some(l), r) = (local, &remote[&rel]) else { continue };
+                let Some(md5) = ctx.known_hash(&rel, l) else {
+                    plan.to_hash.push(rel);
+                    continue;
+                };
+                if md5.eq_ignore_ascii_case(&r.etag) {
+                    // Same bytes on both sides: only remember it.
+                    state.files.insert(rel, l.received(r));
+                    *noted = true;
+                    continue;
+                }
+                let upload_wins = match different {
+                    Different::Upload => true,
+                    // Last writer wins: the file with the later mtime.
+                    Different::NewerWins => parse_rfc3339_ns(&r.modified)
+                        .is_none_or(|remote_ns| l.mtime_ns > remote_ns),
+                };
+                if upload_wins {
+                    plan.uploads.extend(upload(rel));
+                } else {
+                    plan.downloads.push(Download {
+                        remote: r.clone(),
+                        rel,
+                        local,
+                        keep_loser: true,
+                    });
+                }
+            }
         }
     }
 
-    drop(unreadable);
+    let failed = lock(&ctx.copy_failed).clone();
+    let (download, place) = plan.downloads.into_iter().partition(|d| failed.contains(&d.rel));
+    plan.downloads = place;
     pair_local_moves(&mut plan, sources);
-    // New local files that may be renamed bucket files: hash them too.
-    let candidates = remote_move_candidates(ctx, state, &plan, remote);
+    plan.downloads.extend::<Vec<Download>>(download);
 
-    // Hash the files that exist on both sides, in parallel, and show how far
-    // the check is: on a big folder this is the slow part of a round.
-    let hash_jobs: Vec<(&String, u64, Option<String>)> = to_compare
-        .iter()
-        .map(|(rel, _)| (*rel, remote.get(*rel).map_or(0, |r| r.size)))
-        .chain(candidates.iter().map(|(rel, size)| (rel, *size)))
-        .map(|(rel, size)| {
-            let known = Local::read(&files[rel]).ok().and_then(|at| ctx.known_hash(rel, at));
-            (rel, size, known)
-        })
-        .collect();
-    let to_read = || hash_jobs.iter().filter(|(_, _, known)| known.is_none());
-    let check_files = to_read().count() as u64;
-    let check_bytes: u64 = to_read().map(|(_, size, _)| size).sum();
-    let checked_files = AtomicU64::new(0);
-    let checked_bytes = AtomicU64::new(0);
-    let hashed = AtomicBool::new(false);
-    let hashes = thread::scope(|scope| {
-        if check_files > 0 {
-            scope.spawn(|| loop {
-                tx.send(AppCommand::EngineStatus(EngineStatus {
-                    state: EngineState::Scanning,
-                    transfer: Transfer {
-                        check_files,
-                        check_bytes,
-                        checked_files: checked_files.load(Ordering::Relaxed),
-                        checked_bytes: checked_bytes.load(Ordering::Relaxed),
-                        ..Transfer::default()
-                    },
-                    ..Default::default()
-                }));
-                if !tick(ctx, &hashed) {
-                    return;
-                }
-            });
-        }
-        let hashes = pool::parallel_map(&hash_jobs, HASH_WORKERS, |(rel, size, known)| {
-            if let Some(md5) = known {
-                return Ok(md5.clone());
+    // New local files that may be renamed bucket files need their MD5 first.
+    let mut hashed = Vec::new();
+    let mut unread = HashMap::new();
+    for (rel, size) in remote_move_candidates(ctx, state, &plan, remote) {
+        match ctx.known_hash(&rel, files[&rel].local) {
+            Some(md5) => hashed.push(((rel, size), Ok(md5))),
+            None => {
+                unread.insert(rel, size);
             }
-            if ctx.stopping() {
-                return Err("stopped".to_string());
-            }
-            let before = Local::read(&files[*rel]);
-            let result = hash_file(&files[*rel]).map(|(md5, _)| md5);
-            if let (Ok(at), Ok(md5)) = (before, &result) {
-                lock(&ctx.hashes).insert(rel.to_string(), (at, md5.clone()));
-            }
-            checked_files.fetch_add(1, Ordering::Relaxed);
-            checked_bytes.fetch_add(*size, Ordering::Relaxed);
-            result
-        });
-        hashed.store(true, Ordering::Release);
-        hashes
-    });
-    let mut hashes = hashes.into_iter();
-    let compare_hashes: Vec<_> = hashes.by_ref().take(to_compare.len()).collect();
-    pair_remote_moves(state, &mut plan, candidates.into_iter().zip(hashes));
-    for ((rel, different), hash) in to_compare.into_iter().zip(compare_hashes) {
-        let Ok(md5) = hash else {
-            out.retry = true;
-            continue;
-        };
-        let Ok(local) = Local::read(&files[rel]) else {
-            out.retry = true;
-            continue;
-        };
-        let remote = &remote[rel];
-        if md5.eq_ignore_ascii_case(&remote.etag) {
-            // Same bytes on both sides: only remember it.
-            state.files.insert(rel.clone(), local.received(remote));
-            out.changed = true;
-            continue;
         }
-        let upload = match different {
-            Different::Upload => true,
-            // Last writer wins: the file with the later mtime.
-            Different::NewerWins => parse_rfc3339_ns(&remote.modified)
-                .is_none_or(|remote_ns| local.mtime_ns > remote_ns),
-        };
-        if upload {
-            plan.uploads.push(Upload {
-                rel: rel.clone(),
-                abs: files[rel].clone(),
-                local,
-            });
-        } else {
-            plan.downloads.push(Download {
-                rel: rel.clone(),
-                remote: remote.clone(),
-                local: Some(local),
-                keep_loser: true,
-            });
-        }
+    }
+    pair_remote_moves(state, &mut plan, hashed.into_iter());
+    if !unread.is_empty() {
+        // One of these may be the file that seems deleted: wait for the answer.
+        let sizes: HashSet<u64> = unread.values().copied().collect();
+        plan.remote_deletes
+            .retain(|rel| !state.files.get(rel).is_some_and(|t| sizes.contains(&t.size)));
+        plan.uploads.retain(|u| !unread.contains_key(&u.rel));
+        plan.to_hash.extend(unread.into_keys());
     }
     plan
 }
@@ -1390,58 +928,6 @@ fn pair_remote_moves(
     plan.uploads = uploads;
 }
 
-/// Place files from bytes already on disk. A failure falls back to a
-/// download (and a local delete for a rename).
-fn move_local_all(
-    ctx: &Ctx,
-    state: &mut SyncState,
-    plan: &mut Plan,
-    reporter: &Reporter,
-    out: &mut Outcome,
-) {
-    let mut moved = Vec::new();
-    let mut left = Vec::new();
-    for m in std::mem::take(&mut plan.local_moves) {
-        if ctx.stopping() {
-            break;
-        }
-        let to = m.download.rel.clone();
-        match move_local(ctx, &m) {
-            Ok(placed) => {
-                if m.rename {
-                    state.files.remove(&m.from);
-                    left.push(m.from);
-                }
-                state.files.insert(to.clone(), placed);
-                reporter.badges.done(&to);
-                moved.push(to);
-                out.changed = true;
-            }
-            Err(err) => {
-                logs::append(&format!(
-                    "sync: local move {} -> {to} failed: {err}",
-                    m.from
-                ));
-                if m.rename {
-                    plan.local_deletes.push(m.from);
-                }
-                plan.downloads.push(m.download);
-            }
-        }
-        ctx.files_done.fetch_add(1, Ordering::Relaxed);
-    }
-    if !ctx.folders_sync.load(Ordering::Acquire) {
-        remove_emptied_folders(&ctx.root, &left);
-    }
-    if !moved.is_empty() {
-        logs::append(&format!(
-            "sync: placed {} file(s) from local copies",
-            moved.len()
-        ));
-    }
-    reporter.finished(Direction::Moved, &moved);
-}
-
 /// Rename (or copy) one file on disk.
 fn move_local(ctx: &Ctx, m: &LocalMove) -> Result<Synced, String> {
     let from = safe_join(&ctx.root, &m.from)?;
@@ -1474,190 +960,6 @@ fn move_local(ctx: &Ctx, m: &LocalMove) -> Result<Synced, String> {
     Ok(m.download.placed(&to))
 }
 
-/// Ask the server to rename objects inside the store. A rejected move
-/// uploads the file and deletes the old key instead. A failed call skips
-/// both for this round; the next round sees what really happened and does
-/// not try that move again.
-fn move_remote_all(
-    ctx: &Ctx,
-    state: &mut SyncState,
-    plan: &mut Plan,
-    reporter: &Reporter,
-    out: &mut Outcome,
-) -> Result<(), ApiError> {
-    let moves = std::mem::take(&mut plan.remote_moves);
-    let sizes: Vec<u64> = moves.iter().map(|m| m.upload.local.size).collect();
-    let mut moved = Vec::new();
-    let mut reused = 0usize;
-    for (i, range) in chunks_by(&sizes, MOVE_BATCH_FILES, MOVE_BATCH_BYTES)
-        .into_iter()
-        .enumerate()
-    {
-        if ctx.stopping() {
-            break;
-        }
-        // Every turn does at least one batch.
-        if i > 0 && ctx.turn_over() {
-            out.more = true;
-            break;
-        }
-        let group = &moves[range];
-        let requests: Vec<MoveRequest> = group
-            .iter()
-            .map(|m| MoveRequest {
-                from: m.from.clone(),
-                to: m.upload.rel.clone(),
-                etag: m.etag.clone(),
-            })
-            .collect();
-        for m in group {
-            reporter.file(Direction::Moved, false, &m.upload.rel);
-        }
-        let answer = ctx.api.move_files(&requests);
-        ctx.cloud_left
-            .fetch_sub(group.iter().map(|m| m.upload.local.size).sum(), Ordering::Relaxed);
-        let results = match answer {
-            Ok(results) => results,
-            Err(ApiError::Auth(err)) => return Err(ApiError::Auth(err)),
-            Err(err) => {
-                logs::append(&format!("sync: move call failed: {err}"));
-                lock(&ctx.move_failed).extend(group.iter().map(|m| m.upload.rel.clone()));
-                out.retry = true;
-                ctx.files_done
-                    .fetch_add(group.len() as u64, Ordering::Relaxed);
-                ctx.up_skipped.fetch_add(
-                    group.iter().map(|m| m.upload.local.size).sum(),
-                    Ordering::Relaxed,
-                );
-                continue;
-            }
-        };
-        for (m, result) in group.iter().zip(results) {
-            let u = &m.upload;
-            match result {
-                Ok(etag) => {
-                    ctx.files_done.fetch_add(1, Ordering::Relaxed);
-                    ctx.up_skipped.fetch_add(u.local.size, Ordering::Relaxed);
-                    match &m.from {
-                        Some(from) => {
-                            state.files.remove(from);
-                        }
-                        None => reused += 1,
-                    }
-                    // A file edited since the hash uploads next round.
-                    if Local::read(&u.abs) == Ok(u.local) {
-                        state.files.insert(u.rel.clone(), u.local.synced(etag));
-                        reporter.badges.done(&u.rel);
-                    } else {
-                        out.retry = true;
-                    }
-                    moved.push(u.rel.clone());
-                    out.changed = true;
-                }
-                Err(err) => {
-                    // No stored copy is the normal case for a new file.
-                    if m.from.is_some() || err != "Not found." {
-                        let from = m.from.as_deref().unwrap_or("bucket history");
-                        logs::append(&format!("sync: move {from} -> {} failed: {err}", u.rel));
-                    }
-                    lock(&ctx.move_failed).insert(u.rel.clone());
-                    plan.uploads.push(u.clone());
-                    if let Some(from) = &m.from {
-                        lock(&ctx.held_deletes).insert(from.clone(), u.rel.clone());
-                        plan.remote_deletes.push(from.clone());
-                    }
-                }
-            }
-        }
-        // A fallback counts as done when its upload ends.
-    }
-    if !moved.is_empty() {
-        logs::append(&format!(
-            "sync: moved {} file(s) in the bucket ({reused} from history)",
-            moved.len()
-        ));
-    }
-    reporter.finished(Direction::Moved, &moved);
-    Ok(())
-}
-
-/// Split work into batches bounded by file count and bytes.
-fn chunks(sizes: &[u64]) -> Vec<Range<usize>> {
-    chunks_by(sizes, BATCH_FILES, BATCH_BYTES)
-}
-
-fn chunks_by(sizes: &[u64], max_files: usize, max_bytes: u64) -> Vec<Range<usize>> {
-    let mut out = Vec::new();
-    let mut start = 0;
-    let mut bytes = 0u64;
-    for (i, size) in sizes.iter().enumerate() {
-        let full = i - start >= max_files || (i > start && bytes + size > max_bytes);
-        if full {
-            out.push(start..i);
-            start = i;
-            bytes = 0;
-        }
-        bytes += size;
-    }
-    if start < sizes.len() {
-        out.push(start..sizes.len());
-    }
-    out
-}
-
-/// Signs URLs one batch at a time, when the first worker reaches the batch.
-/// URLs stay fresh on slow links, and no batch waits for another to finish.
-struct UrlBook<'a> {
-    ctx: &'a Ctx<'a>,
-    method: Method,
-    paths: Vec<String>,
-    batches: Vec<Range<usize>>,
-    signed: Vec<OnceLock<Result<Vec<String>, String>>>,
-    /// First signing error; it ends the round after the workers stop.
-    error: Mutex<Option<ApiError>>,
-}
-
-impl<'a> UrlBook<'a> {
-    fn new(ctx: &'a Ctx<'a>, method: Method, paths: Vec<String>, sizes: &[u64]) -> Self {
-        let batches = chunks(sizes);
-        let signed = batches.iter().map(|_| OnceLock::new()).collect();
-        Self {
-            ctx,
-            method,
-            paths,
-            batches,
-            signed,
-            error: Mutex::new(None),
-        }
-    }
-
-    fn url(&self, index: usize) -> Result<String, String> {
-        let batch = self.batches.partition_point(|range| range.end <= index);
-        let range = self.batches[batch].clone();
-        let urls = self.signed[batch].get_or_init(|| {
-            if let Some(err) = lock(&self.error).as_ref() {
-                return Err(err.to_string());
-            }
-            self.ctx
-                .api
-                .sign(self.method, &self.paths[range.clone()])
-                .map_err(|err| {
-                    let text = err.to_string();
-                    lock(&self.error).get_or_insert(err);
-                    text
-                })
-        });
-        match urls {
-            Ok(urls) => Ok(urls[index - range.start].clone()),
-            Err(err) => Err(format!("sign: {err}")),
-        }
-    }
-
-    fn into_error(self) -> Option<ApiError> {
-        self.error.into_inner().unwrap_or_else(|p| p.into_inner())
-    }
-}
-
 /// The file changed on disk during the transfer. Not a failure: the next
 /// round moves the new bytes.
 const CHANGING: &str = "changed while syncing; will retry";
@@ -1667,7 +969,6 @@ trait Job: Sync {
     const DIR: Direction;
     const METHOD: Method;
     fn rel(&self) -> &str;
-    fn size(&self) -> u64;
     /// Move the file. `url` signs it just before use.
     fn run(
         &self,
@@ -1675,72 +976,6 @@ trait Job: Sync {
         reporter: &Reporter,
         url: &dyn Fn() -> Result<String, String>,
     ) -> Result<Synced, String>;
-}
-
-fn transfer_all<J: Job>(
-    ctx: &Ctx,
-    state: &mut SyncState,
-    files: &[J],
-    reporter: &Reporter,
-    out: &mut Outcome,
-) -> Result<(), ApiError> {
-    if files.is_empty() {
-        return Ok(());
-    }
-    let sizes: Vec<u64> = files.iter().map(J::size).collect();
-    let paths = files.iter().map(|f| f.rel().to_string()).collect();
-    let book = UrlBook::new(ctx, J::METHOD, paths, &sizes);
-    let jobs: Vec<(usize, &J)> = files.iter().enumerate().collect();
-    let results = pool::split_map(
-        &jobs,
-        |(_, file)| file.size() >= BIG_FILE_BYTES,
-        SMALL_WORKERS,
-        BIG_WORKERS,
-        |&(i, file)| {
-            if ctx.stopping() {
-                return Err("stopped".to_string());
-            }
-            if i > 0 && ctx.turn_over() {
-                return Err(LATER.to_string());
-            }
-            let path = file.rel().to_string();
-            let result = file.run(ctx, reporter, &|| book.url(i));
-            ctx.files_done.fetch_add(1, Ordering::Relaxed);
-            match &result {
-                Ok(_) => {
-                    reporter.badges.done(&path);
-                    reporter.file(J::DIR, true, &path);
-                }
-                Err(err) if err == CHANGING => {
-                    reporter.line(Activity::Waiting { dir: J::DIR, path });
-                }
-                Err(_) if ctx.stopping() => {}
-                Err(err) => {
-                    let reason = err.clone();
-                    reporter.line(Activity::Failed { path, reason });
-                }
-            }
-            result
-        },
-    );
-    let mut done = 0usize;
-    for (file, result) in files.iter().zip(results) {
-        match result {
-            Ok(synced) => {
-                state.files.insert(file.rel().to_string(), synced);
-                done += 1;
-            }
-            Err(_) if ctx.stopping() => {}
-            Err(err) if err == LATER => out.more = true,
-            Err(err) => {
-                logs::append(&format!("sync: {} {}: {err}", J::DIR.verb(false), file.rel()));
-                out.retry = true;
-            }
-        }
-    }
-    out.changed |= done > 0;
-    logs::append(&format!("sync: {} {done} file(s)", J::DIR.verb(true)));
-    book.into_error().map_or(Ok(()), Err)
 }
 
 impl Job for Upload {
@@ -1751,10 +986,6 @@ impl Job for Upload {
         &self.rel
     }
 
-    fn size(&self) -> u64 {
-        self.local.size
-    }
-
     fn run(
         &self,
         ctx: &Ctx,
@@ -1763,14 +994,12 @@ impl Job for Upload {
     ) -> Result<Synced, String> {
         let url = url()?;
         reporter.file(Self::DIR, false, &self.rel);
-        let store = ctx.store.for_file(&self.rel, self.local.size);
+        let store = ctx.store.for_file(&self.rel, self.local.size, true);
         let sent = with_retries(ctx, || store.put_file(&url, &self.abs));
         ctx.store.file_ended(&self.rel);
         let etag = sent?;
-        // Stored bytes must be the bytes that were planned.
-        if Local::read(&self.abs) != Ok(self.local) {
-            return Err(CHANGING.into());
-        }
+        // The bucket holds it now, also when the file here changed or went away
+        // meanwhile: the next plan compares it with this and sends the change.
         Ok(self.local.synced(etag))
     }
 }
@@ -1792,10 +1021,6 @@ impl Job for Download {
 
     fn rel(&self) -> &str {
         &self.rel
-    }
-
-    fn size(&self) -> u64 {
-        self.remote.size
     }
 
     /// Download to a temp file next to the target, then rename it into place.
@@ -1820,7 +1045,7 @@ impl Job for Download {
             ""
         };
         let size = self.remote.size;
-        let store = ctx.store.for_file(&self.rel, size);
+        let store = ctx.store.for_file(&self.rel, size, false);
         let received = with_retries(ctx, || store.get_file_fast(&url, &tmp, size, md5));
         ctx.store.file_ended(&self.rel);
         received?;
@@ -1850,41 +1075,6 @@ impl Job for Download {
         }
         Ok(self.placed(&abs))
     }
-}
-
-fn delete_remote_batch(
-    ctx: &Ctx,
-    state: &mut SyncState,
-    batch: &[String],
-    reporter: &Reporter,
-    out: &mut Outcome,
-) -> Result<(), ApiError> {
-    let urls = ctx.api.sign(Method::Delete, batch)?;
-    let jobs: Vec<(&String, &String)> = batch.iter().zip(&urls).collect();
-    let results = pool::parallel_map(&jobs, TRANSFER_WORKERS, |(_, url)| {
-        with_retries(ctx, || ctx.store.delete(url))
-    });
-    let mut done = Vec::new();
-    for ((rel, _), result) in jobs.iter().zip(results) {
-        match result {
-            Ok(()) => {
-                state.files.remove(*rel);
-                done.push((*rel).clone());
-            }
-            Err(_) if ctx.stopping() => {}
-            Err(err) => {
-                logs::append(&format!("sync: delete {rel} failed: {err}"));
-                out.retry = true;
-            }
-        }
-    }
-    out.changed |= !done.is_empty();
-    logs::append(&format!(
-        "sync: deleted {} file(s) from the bucket",
-        done.len()
-    ));
-    reporter.finished(Direction::DeletedRemote, &done);
-    Ok(())
 }
 
 /// A single-part ETag is the 32-hex MD5 of the bytes.
@@ -2088,20 +1278,6 @@ fn safe_join(root: &Path, rel: &str) -> Result<PathBuf, String> {
         abs.push(part);
     }
     Ok(abs)
-}
-
-/// Sleep up to `total`. Returns early on stop, or on `wake` when given.
-fn sleep_interruptible(stop: &AtomicBool, wake: Option<&AtomicBool>, total: Duration) {
-    let mut left = total;
-    let step = Duration::from_millis(100);
-    while left > Duration::ZERO
-        && !stop.load(Ordering::Acquire)
-        && !wake.is_some_and(|w| w.load(Ordering::Acquire))
-    {
-        let slice = step.min(left);
-        thread::sleep(slice);
-        left = left.saturating_sub(slice);
-    }
 }
 
 #[cfg(test)]
@@ -2328,16 +1504,6 @@ mod tests {
     }
 
     #[test]
-    fn chunks_respect_file_and_byte_caps() {
-        let many = vec![1u64; 450];
-        let sizes: Vec<usize> = chunks(&many).iter().map(|r| r.len()).collect();
-        assert_eq!(sizes, vec![200, 200, 50]);
-        let big = [BATCH_BYTES, 1, BATCH_BYTES];
-        assert_eq!(chunks(&big), vec![0..1, 1..2, 2..3]);
-        assert!(chunks(&[]).is_empty());
-    }
-
-    #[test]
     fn normalize_nested_relative_path() {
         let p = Path::new("a").join("b").join("c.txt");
         assert_eq!(normalize_rel_path(&p).unwrap(), "a/b/c.txt");
@@ -2379,7 +1545,7 @@ mod tests {
         let stop = AtomicBool::new(false);
         let api = SyncApiClient::new("http://127.0.0.1:1", "unused");
         let ctx = Ctx::new(root.clone(), api, FileStore::new(), &stop);
-        lock(&ctx.unreadable).insert("locked/deep".into(), "Access is denied.".into());
+        let unreadable = BTreeMap::from([("locked/deep".to_string(), "Access is denied.".to_string())]);
         let mut state = SyncState::default();
         for rel in ["locked/deep/a.txt", "locked/deep/b/c.txt", "locked/deeper.txt"] {
             state.files.insert(rel.into(), tip("e1"));
@@ -2388,10 +1554,9 @@ mod tests {
         for rel in ["locked/deep/a.txt", "locked/deep/other.txt", "locked/deeper.txt"] {
             remote_map.insert(rel.to_string(), remote("e1"));
         }
-        let files = scan_files(&root).unwrap().files;
-        let (tx, _rx) = std::sync::mpsc::channel();
-        let mut out = Outcome::default();
-        let plan = make_plan(&ctx, &mut state, &files, &remote_map, &mut out, &Outbox::new(tx));
+        let files = index::Index::read(&root).unwrap().files;
+        let idle = HashSet::new();
+        let plan = make_plan(&ctx, &mut state, &files, &remote_map, &unreadable, &idle, false, &mut false);
         let uploads: Vec<_> = plan.uploads.iter().map(|u| u.rel.as_str()).collect();
         assert_eq!(uploads, ["new.txt"]);
         assert!(plan.downloads.is_empty() && plan.local_deletes.is_empty());
@@ -2400,7 +1565,7 @@ mod tests {
         assert_eq!(state.files.len(), 3);
 
         // Changes under it do not start a scan at every poll.
-        assert!(!remote_differs(&remote_map, &state, &lock(&ctx.unreadable)));
+        assert!(!remote_differs(&remote_map, &state, &unreadable));
         assert!(remote_differs(&remote_map, &state, &BTreeMap::new()));
         let _ = fs::remove_dir_all(&root);
     }
@@ -2430,7 +1595,7 @@ mod tests {
         let secs = Duration::from_secs;
         assert_eq!(poll_wait(false, secs(0)), secs(4));
         assert_eq!(poll_wait(true, secs(0)), secs(60));
-        assert_eq!(poll_wait(false, secs(3)), secs(30));
+        assert_eq!(poll_wait(false, secs(3)), secs(9));
         assert_eq!(poll_wait(true, secs(40)), secs(120));
     }
 
@@ -2494,34 +1659,53 @@ mod tests {
             state.files.insert(name.into(), tip);
         }
         fs::write(ctx.root.join("edited.txt"), b"a newer text").unwrap();
-        let mut out = Outcome::default();
-        let reporter = Reporter::new(Outbox::new(std::sync::mpsc::channel().0));
         let paths = ["same.txt".to_string(), "edited.txt".to_string()];
-        delete_local_all(&ctx, &mut state, &paths, &reporter, &mut out);
+        let (removed, kept) = delete_local_all(&ctx, &mut state, &paths);
         assert!(!ctx.root.join("same.txt").exists());
         assert_eq!(fs::read(ctx.root.join("edited.txt")).unwrap(), b"a newer text");
-        assert!(out.retry && state.files.contains_key("edited.txt"));
+        assert_eq!((removed, kept), (vec!["same.txt".to_string()], vec!["edited.txt".to_string()]));
+        assert!(state.files.contains_key("edited.txt"));
         let _ = fs::remove_dir_all(&ctx.root);
     }
 
     #[test]
     fn a_refused_rename_keeps_the_old_object_until_the_new_one_is_up() {
-        let stop = AtomicBool::new(false);
-        let ctx = offline_ctx("held-delete", &stop);
-        lock(&ctx.held_deletes).insert("old.txt".into(), "new.txt".into());
+        let mut held = HashMap::from([("old.txt".to_string(), "new.txt".to_string())]);
         let deletes = || vec!["old.txt".to_string(), "other.txt".to_string()];
-        let uploads = [upload("new.txt", 5)];
-        // Also in a later round, when the rename is not planned as one again.
-        for _ in 0..2 {
-            let (now, held) = split_held(deletes(), &uploads, &ctx);
-            assert_eq!((now, held), (vec!["other.txt".to_string()], vec!["old.txt".to_string()]));
+        let nobody = HashSet::new();
+        let waits = Plan { uploads: vec![upload("new.txt", 5)], remote_deletes: deletes(), ..Plan::default() };
+        let runs = Plan { remote_deletes: deletes(), ..Plan::default() };
+        for (mut plan, busy) in [(waits, nobody.clone()), (runs, HashSet::from(["new.txt".to_string()]))] {
+            hold_deletes(&mut plan, &busy, &mut held);
+            assert_eq!(plan.remote_deletes, ["other.txt"]);
         }
+        // Uploaded: nothing waits for it any more.
+        let mut done = Plan { remote_deletes: deletes(), ..Plan::default() };
+        hold_deletes(&mut done, &nobody, &mut held);
+        assert_eq!(done.remote_deletes, deletes());
+    }
+
+    #[test]
+    fn a_renamed_file_keeps_its_old_object_until_it_is_recognised() {
+        let root = temp_root("rename-wait");
+        fs::write(root.join("new.bin"), b"0123456789").unwrap();
+        let stop = AtomicBool::new(false);
+        let ctx = Ctx::new(root.clone(), SyncApiClient::new("http://127.0.0.1:9", "t"), FileStore::new(), &stop);
+        let (md5, _) = hash_file(&root.join("new.bin")).unwrap();
         let mut state = SyncState::default();
-        assert!(!is_uploaded(&state, &uploads[0]));
-        state.files.insert("new.txt".into(), uploads[0].local.synced("e"));
-        assert!(is_uploaded(&state, &uploads[0]));
-        assert_eq!(split_held(deletes(), &[], &ctx), (deletes(), vec![]));
-        let _ = fs::remove_dir_all(&ctx.root);
+        state.files.insert("old.bin".into(), synced(&md5, 10));
+        let remote_map = HashMap::from([("old.bin".to_string(), remote(&md5))]);
+        let files = index::Index::read(&root).unwrap().files;
+        let (none, idle) = (BTreeMap::new(), HashSet::new());
+        let mut plan = || make_plan(&ctx, &mut state, &files, &remote_map, &none, &idle, false, &mut false);
+        let first = plan();
+        assert_eq!(first.to_hash, ["new.bin"]);
+        assert!(first.remote_deletes.is_empty() && first.uploads.is_empty());
+        lock(&ctx.hashes).insert("new.bin".into(), (files["new.bin"].local, md5.clone()));
+        let second = plan();
+        assert_eq!(second.remote_moves.len(), 1);
+        assert!(second.to_hash.is_empty() && second.remote_deletes.is_empty() && second.uploads.is_empty());
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -2674,12 +1858,12 @@ mod tests {
         );
         let mut st = SyncState::default();
         let mut sync = |st: &mut SyncState| {
-            let out = sync_round(&ctx, st, true, &mut reporter).expect("sync");
+            let done = engine::run(&ctx, st, &mut reporter, true, &mut |_| {}).expect("sync");
             let said: Vec<_> = rx
                 .try_iter()
                 .filter(|m| matches!(m, AppCommand::Activity(_)))
                 .collect();
-            assert!(!out.retry, "sync wanted a retry: {said:?}");
+            assert!(done, "sync wanted a retry: {said:?}");
         };
         let listed = |ctx: &Ctx| -> HashMap<String, String> {
             let listing = ctx.api.list_files().unwrap();
@@ -2771,20 +1955,15 @@ mod tests {
             );
             (ctx, SyncState::default())
         };
-        let (mut a, mut sa) = device("A");
+        let (a, mut sa) = device("A");
         let (b, mut sb) = device("B");
         let mut sync = |ctx: &Ctx, st: &mut SyncState| {
-            let out = loop {
-                let out = sync_round(ctx, st, true, &mut reporter).expect("sync");
-                if !out.more {
-                    break out;
-                }
-            };
+            let done = engine::run(ctx, st, &mut reporter, true, &mut |_| {}).expect("sync");
             let said: Vec<_> = rx
                 .try_iter()
                 .filter(|m| matches!(m, AppCommand::Activity(_)))
                 .collect();
-            assert!(!out.retry, "sync wanted a retry: {said:?}");
+            assert!(done, "sync wanted a retry: {said:?}");
         };
         let same_tree = |x: &Path, y: &Path| {
             let (Scan { files: fx, folders: dx, .. }, Scan { files: fy, folders: dy, .. }) =
@@ -3019,30 +2198,118 @@ mod tests {
         same_tree(&a.root, &b.root);
         assert!(!a.root.join("renamed").exists() && !a.root.join("plans").exists());
 
-        // A big sync makes way: what changes on A while it sends old files
-        // reaches B before the rest of them.
-        fs::create_dir_all(a.root.join("backlog")).unwrap();
+        // Both engines live at the same time, as on two computers.
+        let halt = AtomicBool::new(false);
+        let live = |tag: &str, root: &Path| {
+            Ctx::new(
+                root.to_path_buf(),
+                SyncApiClient::new(&env("BST_E2E_API"), &env(&format!("BST_E2E_{tag}_TOKEN"))),
+                FileStore::new(),
+                &halt,
+            )
+        };
+        let (la, lb) = (live("A", &a.root), live("B", &b.root));
+        let (ra, rb) = (a.root.clone(), b.root.clone());
+        let wait_for = |what: &str, secs: u64, ok: &dyn Fn() -> bool| {
+            let started = Instant::now();
+            while !ok() {
+                assert!(started.elapsed() < Duration::from_secs(secs), "{what}: not after {secs} s");
+                thread::sleep(Duration::from_millis(50));
+            }
+            eprintln!("{what}: {:.1} s", started.elapsed().as_secs_f64());
+        };
+        let count = |root: &Path| fs::read_dir(root.join("backlog")).map_or(0, |all| all.count());
+        fs::create_dir_all(ra.join("backlog")).unwrap();
         let old = UNIX_EPOCH + Duration::from_secs(1_600_000_000);
         for i in 0..3000 {
-            let path = a.root.join(format!("backlog/{i:04}.txt"));
+            let path = ra.join(format!("backlog/{i:04}.txt"));
             fs::write(&path, format!("old {i}")).unwrap();
             fs::File::options().write(true).open(&path).unwrap().set_modified(old).unwrap();
         }
-        let mut turns = Reporter::new(Outbox::new(std::sync::mpsc::channel().0));
-        a.turn = Duration::from_millis(300);
-        let first = sync_round(&a, &mut sa, true, &mut turns).expect("sync");
-        assert!(first.more, "3000 files fitted in one short turn");
-        fs::write(a.root.join("urgent.txt"), b"now").unwrap();
-        fs::remove_file(a.root.join("empty.txt")).unwrap();
-        let second = sync_round(&a, &mut sa, true, &mut turns).expect("sync");
-        assert!(second.more);
-        sync_round(&b, &mut sb, true, &mut turns).expect("sync");
-        assert_eq!(fs::read(b.root.join("urgent.txt")).unwrap(), b"now");
-        assert!(!b.root.join("empty.txt").exists());
-        let here = fs::read_dir(b.root.join("backlog")).unwrap().count();
-        assert!(here < 3000, "B already had everything");
-        while sync_round(&a, &mut sa, true, &mut turns).expect("sync").more {}
-        while sync_round(&b, &mut sb, true, &mut turns).expect("sync").more {}
+        struct Halt<'a>(&'a AtomicBool);
+        impl Drop for Halt<'_> {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+        thread::scope(|scope| {
+            // Also when an assert fails: let the engines end.
+            let _halt = Halt(&halt);
+            for (ctx, st) in [(&la, &mut sa), (&lb, &mut sb)] {
+                scope.spawn(move || {
+                    let mut reporter = Reporter::new(Outbox::new(std::sync::mpsc::channel().0));
+                    engine::run(ctx, st, &mut reporter, false, &mut |_| {}).expect("engine");
+                });
+            }
+            // Small changes pass the backlog.
+            wait_for("backlog started", 60, &|| count(&rb) > 50);
+            fs::write(ra.join("urgent.txt"), b"now").unwrap();
+            fs::remove_file(ra.join("empty.txt")).unwrap();
+            fs::create_dir_all(ra.join("urgent folder/in")).unwrap();
+            wait_for("urgent file, delete and folder", 20, &|| {
+                fs::read(rb.join("urgent.txt")).is_ok_and(|b| b == b"now")
+                    && !rb.join("empty.txt").exists()
+                    && rb.join("urgent folder/in").is_dir()
+            });
+            eprintln!("B had {} of 3000 then", count(&rb));
+            fs::rename(rb.join("urgent folder"), rb.join("urgent renamed")).unwrap();
+            wait_for("folder renamed on B", 20, &|| {
+                ra.join("urgent renamed/in").is_dir() && !ra.join("urgent folder").exists()
+            });
+            wait_for("whole backlog", 120, &|| count(&rb) == 3000);
+
+            // Both people work at once, each mostly in their own files.
+            let seed = std::env::var("BST_E2E_SEED").ok().and_then(|n| n.parse().ok());
+            let mut x: u64 = seed.unwrap_or(42);
+            let mut roll = |n: u64| {
+                x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                (x >> 33) % n
+            };
+            for step in 0..400 {
+                let root = if roll(2) == 0 { &ra } else { &rb };
+                let side = if root == &ra { "a" } else { "b" };
+                let owner = if roll(10) == 0 { "shared" } else { side };
+                let dir = root.join(format!("work/{owner}{}", roll(4)));
+                let file = dir.join(format!("{}.txt", roll(6)));
+                match roll(10) {
+                    0..=4 => {
+                        let _ = fs::create_dir_all(&dir);
+                        let _ = fs::write(&file, format!("{step} {side}"));
+                    }
+                    5 => drop(fs::write(dir.join("large.bin"), noisy(300_000, roll(5)))),
+                    6 => drop(fs::remove_file(&file)),
+                    7 => drop(fs::rename(&file, root.join(format!("work/{}-{}.txt", side, roll(9))))),
+                    8 => drop(fs::rename(&dir, root.join(format!("work/{owner}{}", roll(4))))),
+                    _ => drop(fs::remove_dir_all(&dir)),
+                }
+                thread::sleep(Duration::from_millis(roll(50)));
+            }
+            let tree = |root: &Path| {
+                let scan = scan_files(root).unwrap();
+                let files: BTreeMap<_, _> =
+                    scan.files.iter().map(|(rel, abs)| (rel.clone(), hash_file(abs).ok())).collect();
+                (files, scan.folders)
+            };
+            // What only one side touched must end up exactly as it left it.
+            let own = |root: &Path, side: &str| {
+                let (files, folders) = tree(root);
+                let mine = |rel: &String| rel.starts_with(&format!("work/{side}"));
+                (
+                    files.into_iter().filter(|(rel, _)| mine(rel)).collect::<Vec<_>>(),
+                    folders.into_iter().filter(mine).collect::<Vec<_>>(),
+                )
+            };
+            let (left_a, left_b) = (own(&ra, "a"), own(&rb, "b"));
+            wait_for("both sides the same after 400 random changes", 90, &|| tree(&ra) == tree(&rb));
+            assert_eq!(own(&ra, "a"), left_a, "work done on A was lost or came back");
+            assert_eq!(own(&rb, "b"), left_b, "work done on B was lost or came back");
+            // And they stay so.
+            let (before, files) = (tree(&ra), tree(&ra).0.len());
+            thread::sleep(Duration::from_secs(10));
+            assert_eq!(tree(&ra), before, "A changed after everything was synced");
+            assert_eq!(tree(&rb), before, "B changed after everything was synced");
+            assert_eq!(la.api.list_files().unwrap().files.len(), files, "the bucket differs");
+        });
         same_tree(&a.root, &b.root);
 
         // 7. Google Drive moves pieces of files through a folder in here, and
@@ -3099,7 +2366,7 @@ mod tests {
             &stop,
         );
         let mut st = SyncState::default();
-        let err = sync_round(&ctx, &mut st, true, &mut reporter)
+        let err = engine::run(&ctx, &mut st, &mut reporter, true, &mut |_| {})
             .err()
             .expect("missing watch folder must return Err");
         assert!(err.to_string().contains("watch folder not found"), "got {err}");

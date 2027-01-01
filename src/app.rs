@@ -151,10 +151,9 @@ impl Activity {
     pub fn label(&self) -> String {
         let name = file_name(self.path().unwrap_or_default());
         match self {
-            Activity::File { dir: Direction::DeletedRemote, .. } => {
-                format!("{name} (deleted on server)")
+            Activity::File { dir: Direction::DeletedRemote | Direction::DeletedLocal, .. } => {
+                format!("{name} deleted")
             }
-            Activity::File { dir: Direction::DeletedLocal, .. } => format!("{name} (deleted here)"),
             Activity::File { done: true, .. } => name.to_string(),
             Activity::File { dir, .. } => format!("{} {name}", dir.verb(false)),
             Activity::Waiting { .. } => format!("{name} changed, will retry"),
@@ -177,6 +176,9 @@ pub enum Direction {
     Moved,
 }
 
+/// Icon of a delete row. Both apps draw a bin for it: not every font has one.
+pub const BIN: &str = "\u{1F5D1}";
+
 impl Direction {
     const ALL: [Direction; 5] = [
         Direction::Up,
@@ -186,12 +188,12 @@ impl Direction {
         Direction::Moved,
     ];
 
-    /// Arrow for upload, download and delete rows.
+    /// Arrow for a file that moves, `BIN` for a delete.
     pub fn icon(self) -> &'static str {
         match self {
             Direction::Up => "\u{2191}",
             Direction::Down => "\u{2193}",
-            Direction::DeletedRemote | Direction::DeletedLocal => "\u{2715}",
+            Direction::DeletedRemote | Direction::DeletedLocal => BIN,
             Direction::Moved => "\u{2192}",
         }
     }
@@ -743,8 +745,8 @@ mod tests {
             ("Uploaded a/b c.txt", "b c.txt", true),
             ("Downloading a.txt", "Downloading a.txt", false),
             ("Downloaded a.txt", "a.txt", true),
-            ("Deleted a.txt", "a.txt (deleted on server)", true),
-            ("Removed a.txt", "a.txt (deleted here)", true),
+            ("Deleted a.txt", "a.txt deleted", true),
+            ("Removed a.txt", "a.txt deleted", true),
             ("Moving a.txt", "Moving a.txt", false),
             ("Moved 12 files", "12 files", true),
             ("Waiting to upload m/a.glb", "a.glb changed, will retry", false),

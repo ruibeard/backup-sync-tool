@@ -382,6 +382,22 @@ fn cell(mtm: MainThreadMarker, col: &str, row: NSInteger) -> Retained<NSView> {
     let h = f.fittingSize().height.ceil();
     let wrap = NSView::initWithFrame(NSView::alloc(mtm), rect(0.0, 0.0, 100.0, ROW_H));
     wrap.setAutoresizesSubviews(true);
+    if col == "icon" && f.stringValue().to_string() == crate::app::BIN {
+        let bin = NSImageView::new(mtm);
+        bin.setImage(
+            NSImage::imageWithSystemSymbolName_accessibilityDescription(
+                &NSString::from_str("trash"),
+                Some(&NSString::from_str("Deleted")),
+            )
+            .as_deref(),
+        );
+        bin.setContentTintColor(f.textColor().as_deref());
+        bin.setImageScaling(NSImageScaling::ScaleProportionallyUpOrDown);
+        bin.setFrame(rect(0.0, ((ROW_H - 13.0) / 2.0).floor(), 100.0, 13.0));
+        bin.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable);
+        wrap.addSubview(&bin);
+        return wrap;
+    }
     f.setFrame(rect(0.0, ((ROW_H - h) / 2.0).floor(), 100.0, h));
     f.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable);
     wrap.addSubview(&f);

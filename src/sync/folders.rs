@@ -2,28 +2,28 @@
 //! it, or when it has an entry of its own: an empty object named `folder/`.
 //! Only folders without files need one.
 
-use super::client::{ApiError, Method, RemoteFile};
+use super::client::RemoteFile;
+use super::index::Files;
 use super::state::SyncState;
-use super::{lock, pool, safe_join, under, with_retries, Ctx, Outcome, Plan};
-use super::{BATCH_FILES, TRANSFER_WORKERS};
+use super::{lock, safe_join, under, Ctx, Plan};
 use crate::logs;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 /// Folder work for one round, each list sorted (a parent before its children).
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(super) struct FolderPlan {
     /// Made on another device: make it here.
-    make_local: Vec<String>,
+    pub make_local: Vec<String>,
     /// Gone on another device: remove it here once it is empty.
-    remove_local: Vec<String>,
+    pub remove_local: Vec<String>,
     /// Empty here and new to the bucket: give it an entry.
-    add_entry: Vec<String>,
+    pub add_entry: Vec<String>,
     /// Gone here: remove its entry.
-    drop_entry: Vec<String>,
+    pub drop_entry: Vec<String>,
     /// On both sides now.
-    both: BTreeSet<String>,
+    pub both: BTreeSet<String>,
 }
 
 /// Every folder above `rel`: "a/b/c.txt" -> "a", "a/b".
@@ -54,18 +54,22 @@ pub(super) fn folders_differ(
 }
 
 /// Compare the folders on both sides with the last sync. `plan` is the file
-/// work of the same round: a folder it empties here stays, as an empty one.
+/// work of the same plan: a folder it empties here stays, as an empty one.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn plan_folders(
     state: &SyncState,
     local: &BTreeSet<String>,
     entries: &BTreeSet<String>,
-    files: &HashMap<String, std::path::PathBuf>,
+    files: &Files,
     remote: &HashMap<String, RemoteFile>,
     plan: &Plan,
     unreadable: &BTreeMap<String, String>,
+    busy: &HashSet<String>,
 ) -> FolderPlan {
     let leaves_bucket: HashSet<&String> = (plan.remote_deletes.iter())
         .chain(plan.remote_moves.iter().filter_map(|m| m.from.as_ref()))
+        // Being deleted or renamed right now.
+        .chain(busy.iter().filter(|rel| !files.contains_key(*rel)))
         .collect();
     let leaves_here: HashSet<&String> = (plan.local_deletes.iter())
         .chain(plan.local_moves.iter().filter(|m| m.rename).map(|m| &m.from))
@@ -86,7 +90,7 @@ pub(super) fn plan_folders(
         let name = folder.as_str();
         let known = state.folders.contains(folder);
         let entry = entries.contains(folder);
-        if under(name, unreadable) {
+        if under(name, unreadable) || busy.contains(&format!("{name}/")) {
             if known {
                 out.both.insert(folder.clone());
             }
@@ -119,70 +123,44 @@ pub(super) fn plan_folders(
     out
 }
 
-pub(super) fn apply_folders(
-    ctx: &Ctx,
-    state: &mut SyncState,
-    plan: FolderPlan,
-    out: &mut Outcome,
-) -> Result<(), ApiError> {
-    let mut both = plan.both;
-    // Deepest first, so a parent is empty when its turn comes.
+/// Remove folders that went elsewhere. One that still holds something this app
+/// never syncs stays, and counts as synced. Returns the removed ones.
+pub(super) fn remove_folders(ctx: &Ctx, plan: &mut FolderPlan) -> Vec<String> {
     let mut stuck = HashSet::new();
-    let mut removed = 0usize;
-    for rel in plan.remove_local.iter().rev() {
-        let Ok(dir) = safe_join(&ctx.root, rel) else { continue };
+    let mut removed = Vec::new();
+    // Deepest first, so a parent is empty when its turn comes.
+    for rel in plan.remove_local.drain(..).rev() {
+        let Ok(dir) = safe_join(&ctx.root, &rel) else { continue };
         if remove_folder_if_empty(&dir) {
-            removed += 1;
+            removed.push(rel);
         } else if fs::symlink_metadata(&dir).is_ok() {
             stuck.insert(rel.clone());
-            both.insert(rel.clone());
+            plan.both.insert(rel);
         }
     }
     *lock(&ctx.stuck_folders) = stuck;
-    let mut made = 0usize;
-    for rel in &plan.make_local {
-        match safe_join(&ctx.root, rel).map(fs::create_dir_all) {
-            Ok(Ok(())) => made += 1,
-            _ => {
-                logs::append(&format!("sync: make folder {rel} failed"));
-                both.remove(rel);
-                out.retry = true;
+    if !removed.is_empty() {
+        logs::append(&format!("sync: removed {} folder(s) here", removed.len()));
+    }
+    removed
+}
+
+/// Make folders that came elsewhere. Returns the ones that are here now.
+pub(super) fn make_folders(ctx: &Ctx, plan: &mut FolderPlan) -> Vec<String> {
+    let mut made = Vec::new();
+    for rel in plan.make_local.drain(..) {
+        match safe_join(&ctx.root, &rel).map(fs::create_dir_all) {
+            Ok(Ok(())) => made.push(rel),
+            failed => {
+                logs::append(&format!("sync: make folder {rel} failed: {failed:?}"));
+                plan.both.remove(&rel);
             }
         }
     }
-    for (method, folders) in [(Method::Put, &plan.add_entry), (Method::Delete, &plan.drop_entry)] {
-        for group in folders.chunks(BATCH_FILES) {
-            let keys: Vec<String> = group.iter().map(|rel| format!("{rel}/")).collect();
-            let urls = ctx.api.sign(method, &keys)?;
-            let results = pool::parallel_map(&urls, TRANSFER_WORKERS, |url| {
-                with_retries(ctx, || match method {
-                    Method::Put => ctx.store.put_folder(url),
-                    _ => ctx.store.delete(url),
-                })
-            });
-            for (rel, result) in group.iter().zip(results) {
-                let Err(err) = result else { continue };
-                logs::append(&format!("sync: folder {rel}: {err}"));
-                // Ask again next round: as new here, or as deleted here.
-                match method {
-                    Method::Put => both.remove(rel),
-                    _ => both.insert(rel.clone()),
-                };
-                out.retry = true;
-            }
-        }
+    if !made.is_empty() {
+        logs::append(&format!("sync: made {} folder(s) here", made.len()));
     }
-    let (added, dropped) = (plan.add_entry.len(), plan.drop_entry.len());
-    if removed + made + added + dropped > 0 {
-        logs::append(&format!(
-            "sync: folders: {made} made and {removed} removed here, {added} made and {dropped} removed in the bucket"
-        ));
-    }
-    if state.folders != both {
-        state.folders = both;
-        out.changed = true;
-    }
-    Ok(())
+    made
 }
 
 /// Files the system puts in a folder by itself. They don't keep it alive.
@@ -244,7 +222,9 @@ mod tests {
     /// Plan with files only in the bucket (`remote`) and here (`files`).
     fn plan(known: &[&str], local: &[&str], entries: &[&str], files: &[&str], remote: &[&str], work: &Plan) -> FolderPlan {
         let state = SyncState { folders: set(known), ..SyncState::default() };
-        let files = files.iter().map(|f| (f.to_string(), PathBuf::new())).collect();
+        let local_file = super::super::Local { size: 1, mtime_ns: 1 };
+        let found = super::super::index::Found { abs: std::path::PathBuf::new(), local: local_file };
+        let files = files.iter().map(|f| (f.to_string(), found.clone())).collect();
         let remote = remote
             .iter()
             .map(|f| {
@@ -258,7 +238,7 @@ mod tests {
                 (f.to_string(), file)
             })
             .collect();
-        plan_folders(&state, &set(local), &set(entries), &files, &remote, work, &BTreeMap::new())
+        plan_folders(&state, &set(local), &set(entries), &files, &remote, work, &BTreeMap::new(), &HashSet::new())
     }
 
     #[test]

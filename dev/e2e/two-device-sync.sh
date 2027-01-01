@@ -15,7 +15,11 @@ WORK="$(mktemp -d)"
 PIDS=()
 cleanup() {
   # bash 3.2 (macOS) treats an empty array as unbound under set -u.
-  for pid in ${PIDS[@]+"${PIDS[@]}"}; do kill "$pid" 2>/dev/null || true; done
+  # PHP's workers outlive their parent: stop them too, or they keep the port.
+  for pid in ${PIDS[@]+"${PIDS[@]}"}; do
+    pkill -P "$pid" 2>/dev/null || true
+    kill "$pid" 2>/dev/null || true
+  done
   rm -rf "$WORK"
 }
 trap cleanup EXIT
@@ -38,7 +42,7 @@ start_local_stack() {
   touch "$WORK/e2e.sqlite"
   (cd "$LARAVEL_ROOT" && php artisan migrate --force -q)
   # server.php serves from the working directory, so run it inside public/.
-  (cd "$LARAVEL_ROOT/public" && exec php -S "127.0.0.1:$API_PORT" \
+  (cd "$LARAVEL_ROOT/public" && PHP_CLI_SERVER_WORKERS=8 exec php -S "127.0.0.1:$API_PORT" \
     ../vendor/laravel/framework/src/Illuminate/Foundation/resources/server.php) >"$WORK/api.log" 2>&1 &
   PIDS+=($!)
 

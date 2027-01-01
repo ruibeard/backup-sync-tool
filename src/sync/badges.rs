@@ -96,9 +96,8 @@ impl Badges {
             skipped,
         };
         inner.unsaved = true;
-        inner.saved_at = None;
         drop(inner);
-        self.save(true);
+        self.save(false);
     }
 
     /// One file is now the same on both sides.

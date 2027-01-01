@@ -55,6 +55,13 @@ pub enum ApiError {
     Other(String),
 }
 
+impl ApiError {
+    /// The server answered, and said no to this request: others may still work.
+    pub fn is_refusal(&self) -> bool {
+        matches!(self, Self::Other(text) if text.starts_with("HTTP 4") && !text.starts_with("HTTP 429"))
+    }
+}
+
 impl std::fmt::Display for ApiError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {

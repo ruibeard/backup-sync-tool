@@ -24,6 +24,10 @@ impl Ignore {
             .unwrap_or_default()
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.patterns.is_empty()
+    }
+
     pub fn parse(raw: &str) -> Self {
         let patterns = raw
             .lines()

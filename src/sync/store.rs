@@ -38,8 +38,8 @@ pub struct FileStore {
     sent: Arc<AtomicU64>,
     /// Set when the engine stops: transfers in flight end at the next read.
     stop: Arc<AtomicBool>,
-    /// Files moving now: bytes moved so far, and size.
-    files: Arc<Mutex<HashMap<String, (Arc<AtomicU64>, u64)>>>,
+    /// Files moving now: bytes moved so far, size, and whether it goes up.
+    files: Arc<Mutex<HashMap<String, (Arc<AtomicU64>, u64, bool)>>>,
     /// Counter of the one file this handle moves (see `for_file`).
     file: Option<Arc<AtomicU64>>,
 }
@@ -95,10 +95,10 @@ impl FileStore {
     }
 
     /// A handle that also counts the bytes of `rel`, for its progress row.
-    pub fn for_file(&self, rel: &str, size: u64) -> Self {
+    pub fn for_file(&self, rel: &str, size: u64, sending: bool) -> Self {
         let counter = Arc::new(AtomicU64::new(0));
         super::lock(&self.files)
-            .insert(rel.to_string(), (Arc::clone(&counter), size));
+            .insert(rel.to_string(), (Arc::clone(&counter), size, sending));
         Self {
             file: Some(counter),
             ..self.clone()
@@ -115,9 +115,19 @@ impl FileStore {
     pub fn file_progress(&self) -> HashMap<String, u8> {
         super::lock(&self.files)
             .iter()
-            .map(|(rel, (moved, size))| {
+            .map(|(rel, (moved, size, _))| {
                 let pct = moved.load(Ordering::Relaxed).saturating_mul(100) / (*size).max(1);
                 (rel.clone(), pct.min(99) as u8)
+            })
+            .collect()
+    }
+
+    /// For each file moving now: whether it goes up, the bytes left and its size.
+    pub fn moving(&self) -> Vec<(bool, u64, u64)> {
+        super::lock(&self.files)
+            .values()
+            .map(|(moved, size, sending)| {
+                (*sending, size.saturating_sub(moved.load(Ordering::Relaxed)), *size)
             })
             .collect()
     }
@@ -496,7 +506,7 @@ pub(super) mod tests {
         fs::write(&file, vec![1u8; 1000]).unwrap();
         let (url, _rx) = serve_once("200 OK", "ETag: \"e\"\r\n", Vec::new());
         let store = FileStore::new();
-        let tracked = store.for_file("a.bin", 4000);
+        let tracked = store.for_file("a.bin", 4000, true);
         assert_eq!(store.file_progress()["a.bin"], 0);
         tracked.put_file(&url, &file).unwrap();
         assert_eq!(store.file_progress()["a.bin"], 25);

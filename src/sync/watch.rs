@@ -3,100 +3,66 @@
 //! Uses `notify` (FSEvents on macOS, ReadDirectoryChangesW on Windows). Falls
 //! back to poll-only when the watcher cannot start.
 
+use super::engine::Event;
+use notify::event::ModifyKind;
 use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
-use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc;
-use std::sync::Arc;
-use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::Sender;
+
+/// What the system says about the watch folder.
+pub enum Change {
+    /// These paths changed. True: a folder there came or moved, so what is in
+    /// it is new too.
+    Paths(Vec<(PathBuf, bool)>),
+    /// Events were lost: look at everything.
+    Lost,
+}
 
 pub struct FolderWatcher {
-    stop: Arc<AtomicBool>,
-    handle: Option<JoinHandle<()>>,
     /// Kept alive so the watcher continues delivering events.
-    _watcher: Option<RecommendedWatcher>,
+    _watcher: RecommendedWatcher,
 }
 
 impl FolderWatcher {
-    /// Start watching `root` recursively. Sets `dirty` on any create/modify/remove.
-    pub fn start(root: &Path, dirty: Arc<AtomicBool>) -> Self {
-        let stop = Arc::new(AtomicBool::new(false));
-        if !root.is_dir() {
-            return Self {
-                stop,
-                handle: None,
-                _watcher: None,
-            };
-        }
-
-        let (tx, rx) = mpsc::channel();
-        let mut watcher = match notify::recommended_watcher(tx) {
-            Ok(w) => w,
-            Err(err) => {
-                crate::logs::append(&format!(
-                    "sync: FS watcher unavailable ({err}); using poll only"
-                ));
-                return Self {
-                    stop,
-                    handle: None,
-                    _watcher: None,
-                };
-            }
-        };
-        if let Err(err) = watcher.watch(root, RecursiveMode::Recursive) {
-            crate::logs::append(&format!(
-                "sync: FS watcher failed to watch {}: {err}; using poll only",
-                root.display()
-            ));
-            return Self {
-                stop,
-                handle: None,
-                _watcher: None,
-            };
-        }
-
-        let stop_thread = Arc::clone(&stop);
-        let dirty_thread = Arc::clone(&dirty);
+    /// Watch `root` recursively. `None`: no events, only the regular walk.
+    pub fn start(root: &Path, tx: Sender<Event>) -> Option<Self> {
         // macOS reports real paths, also when `root` goes through a link.
         let watched = if cfg!(windows) { None } else { root.canonicalize().ok() }
             .unwrap_or_else(|| root.to_path_buf());
-        let handle = thread::Builder::new()
-            .name("fs-watch".into())
-            .spawn(move || {
-                while !stop_thread.load(Ordering::Acquire) {
-                    match rx.recv_timeout(Duration::from_millis(250)) {
-                        Ok(Ok(event)) => {
-                            if event_is_interesting(&event.kind)
-                                && !only_ignored_files(&watched, &event.paths)
-                            {
-                                dirty_thread.store(true, Ordering::Release);
-                            }
-                        }
-                        Ok(Err(_)) => {
-                            dirty_thread.store(true, Ordering::Release);
-                        }
-                        Err(mpsc::RecvTimeoutError::Timeout) => {}
-                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        let given = root.to_path_buf();
+        let report = move |event: notify::Result<notify::Event>| {
+            let change = match event {
+                Ok(event) if event.need_rescan() => Change::Lost,
+                Ok(event) => {
+                    if !event_is_interesting(&event.kind) || only_ignored_files(&watched, &event.paths) {
+                        return;
                     }
+                    let deep = !matches!(event.kind, EventKind::Modify(kind) if !matches!(kind, ModifyKind::Name(_)));
+                    let inside = (event.paths.iter())
+                        .filter_map(|path| path.strip_prefix(&watched).ok())
+                        .filter(|rel| !rel.as_os_str().is_empty())
+                        .map(|rel| (given.join(rel), deep))
+                        .collect();
+                    Change::Paths(inside)
                 }
-            })
-            .ok();
-
-        crate::logs::append(&format!("sync: FS watcher active on {}", root.display()));
-        Self {
-            stop,
-            handle,
-            _watcher: Some(watcher),
-        }
-    }
-}
-
-impl Drop for FolderWatcher {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::Release);
-        if let Some(handle) = self.handle.take() {
-            let _ = handle.join();
+                Err(_) => Change::Lost,
+            };
+            let _ = tx.send(Event::Disk(change));
+        };
+        let started = notify::recommended_watcher(report)
+            .and_then(|mut watcher| watcher.watch(root, RecursiveMode::Recursive).map(|()| watcher));
+        match started {
+            Ok(watcher) => {
+                crate::logs::append(&format!("sync: FS watcher active on {}", root.display()));
+                Some(Self { _watcher: watcher })
+            }
+            Err(err) => {
+                crate::logs::append(&format!(
+                    "sync: FS watcher failed on {}: {err}; looking at the whole folder instead",
+                    root.display()
+                ));
+                None
+            }
         }
     }
 }
@@ -123,7 +89,7 @@ fn event_is_interesting(kind: &EventKind) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::PathBuf;
+    use std::time::Duration;
 
     #[test]
     fn temp_only_events_are_ignored() {
@@ -151,21 +117,31 @@ mod tests {
         let root = std::env::temp_dir().join(format!("bst-watch-{}", std::process::id()));
         let drive = root.join(".tmp.driveupload");
         std::fs::create_dir_all(&drive).unwrap();
-        let dirty = Arc::new(AtomicBool::new(false));
-        let watcher = FolderWatcher::start(&root, Arc::clone(&dirty));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let watcher = FolderWatcher::start(&root, tx);
         // Events of the folders made above may still arrive.
-        thread::sleep(Duration::from_secs(1));
-        dirty.store(false, Ordering::Release);
+        std::thread::sleep(Duration::from_secs(1));
+        rx.try_iter().for_each(drop);
         for piece in 0..20 {
             std::fs::write(drive.join(piece.to_string()), b"piece").unwrap();
         }
-        thread::sleep(Duration::from_secs(1));
-        assert!(!dirty.load(Ordering::Acquire), "a piece woke the engine");
-        std::fs::write(root.join("a.txt"), b"a").unwrap();
-        let woke = (0..50).any(|_| {
-            thread::sleep(Duration::from_millis(100));
-            dirty.load(Ordering::Acquire)
-        });
+        std::thread::sleep(Duration::from_secs(1));
+        // Windows also reports the folder itself; that is no file to sync.
+        assert!(rx.try_iter().all(|event| match event {
+            Event::Disk(Change::Paths(paths)) => paths.iter().all(|(path, _)| *path == drive),
+            _ => false,
+        }), "a piece woke the engine");
+        let file = root.join("a.txt");
+        std::fs::write(&file, b"a").unwrap();
+        let mut woke = false;
+        while let Ok(event) = rx.recv_timeout(Duration::from_secs(5)) {
+            if let Event::Disk(Change::Paths(paths)) = event {
+                woke |= paths.iter().any(|(path, _)| *path == file);
+            }
+            if woke {
+                break;
+            }
+        }
         assert!(woke, "a real file did not wake the engine");
         drop(watcher);
         let _ = std::fs::remove_dir_all(&root);

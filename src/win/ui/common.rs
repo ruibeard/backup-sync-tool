@@ -514,7 +514,7 @@ struct ActivityRow {
     at: Option<u64>,
     /// Path under the watch folder; double-click opens it.
     path: Option<String>,
-    /// Up / down / delete arrow, "!" or "i".
+    /// Arrow, bin, "!" or "i".
     icon: &'static str,
 }
 
