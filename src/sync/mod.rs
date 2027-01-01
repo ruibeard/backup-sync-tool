@@ -885,6 +885,7 @@ fn run_plan(
         }
         ctx.files_done.fetch_add(1, Ordering::Relaxed);
     }
+    remove_emptied_folders(&ctx.root, &removed);
     reporter.finished(Direction::DeletedLocal, &removed);
     Ok(())
 }
@@ -1215,15 +1216,17 @@ fn move_local_all(
     out: &mut Outcome,
 ) {
     let mut moved = Vec::new();
+    let mut left = Vec::new();
     for m in std::mem::take(&mut plan.local_moves) {
         if ctx.stopping() {
-            return;
+            break;
         }
         let to = m.download.rel.clone();
         match move_local(ctx, &m) {
             Ok(placed) => {
                 if m.rename {
                     state.files.remove(&m.from);
+                    left.push(m.from);
                 }
                 state.files.insert(to.clone(), placed);
                 reporter.badges.done(&to);
@@ -1243,6 +1246,7 @@ fn move_local_all(
         }
         ctx.files_done.fetch_add(1, Ordering::Relaxed);
     }
+    remove_emptied_folders(&ctx.root, &left);
     if !moved.is_empty() {
         logs::append(&format!(
             "sync: placed {} file(s) from local copies",
@@ -1861,6 +1865,54 @@ fn remove_local_file(root: &Path, rel: &str) -> Result<(), String> {
     }
 }
 
+/// Files the system puts in a folder by itself. They don't keep it alive.
+const FOLDER_JUNK: &[&str] = &[".DS_Store", ".localized", "Icon\r", "Thumbs.db", "desktop.ini"];
+
+/// Remove the folders that held `gone` (files another device deleted or moved
+/// away) and have nothing left in them, deepest first. Never the watch folder.
+fn remove_emptied_folders(root: &Path, gone: &[String]) {
+    let mut folders: Vec<&str> = gone
+        .iter()
+        .flat_map(|rel| rel.match_indices('/').map(move |(i, _)| &rel[..i]))
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .collect();
+    folders.sort_by_key(|rel| std::cmp::Reverse(rel.matches('/').count()));
+    let mut removed = 0u64;
+    for rel in folders {
+        let Ok(dir) = safe_join(root, rel) else { continue };
+        if dir != root && remove_folder_if_empty(&dir) {
+            removed += 1;
+        }
+    }
+    if removed > 0 {
+        logs::append(&format!("sync: removed {removed} emptied folder(s)"));
+    }
+}
+
+fn remove_folder_if_empty(dir: &Path) -> bool {
+    // A link to a folder elsewhere is not ours to remove.
+    if !fs::symlink_metadata(dir).is_ok_and(|meta| meta.is_dir()) {
+        return false;
+    }
+    let Ok(entries) = fs::read_dir(dir).and_then(|all| all.collect::<Result<Vec<_>, _>>()) else {
+        return false;
+    };
+    let junk = |entry: &fs::DirEntry| {
+        let name = entry.file_name();
+        entry.file_type().is_ok_and(|ft| ft.is_file())
+            && FOLDER_JUNK.iter().any(|n| name.to_string_lossy().eq_ignore_ascii_case(n))
+    };
+    if !entries.iter().all(junk) {
+        return false;
+    }
+    for entry in &entries {
+        let _ = fs::remove_file(entry.path());
+    }
+    // Fails, and keeps the folder, when a file arrived in the meantime.
+    fs::remove_dir(dir).is_ok()
+}
+
 fn safe_join(root: &Path, rel: &str) -> Result<PathBuf, String> {
     let rel = rel.replace('\\', "/");
     if rel.is_empty() || rel.starts_with('/') || rel.split('/').any(|p| p == "..") {
@@ -2272,6 +2324,28 @@ mod tests {
         assert!(!root.join("x/y/z.txt").exists());
         // Removing a missing file is fine.
         remove_local_file(&root, "x/y/z.txt").unwrap();
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn emptied_folders_go_and_used_ones_stay() {
+        let root = temp_root("emptied");
+        for dir in ["gone/deep/er", "kept/gone", "ignored", "untouched"] {
+            fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        fs::write(root.join("gone/.DS_Store"), b"x").unwrap();
+        fs::write(root.join("gone/deep/Thumbs.db"), b"x").unwrap();
+        fs::write(root.join("kept/mine.txt"), b"x").unwrap();
+        fs::write(root.join("ignored/film.mp4.part"), b"x").unwrap();
+        let gone = ["gone/deep/er/a.txt", "gone/b.txt", "kept/gone/c.txt", "ignored/d.txt", "top.txt"];
+        remove_emptied_folders(&root, &gone.map(String::from));
+        assert!(!root.join("gone").exists());
+        assert!(!root.join("kept/gone").exists() && root.join("kept/mine.txt").exists());
+        assert!(root.join("ignored/film.mp4.part").exists());
+        // Empty, but sync never took a file out of it.
+        assert!(root.join("untouched").exists());
+        remove_emptied_folders(&root, &["a.txt".into()]);
+        assert!(root.exists());
         let _ = fs::remove_dir_all(root);
     }
 
@@ -2689,7 +2763,7 @@ mod tests {
         sync(&b, &mut sb);
         same_tree(&a.root, &b.root);
         assert!(b.root.join("moved/deep/big.bin").exists());
-        assert!(!b.root.join("docs/deep/big.bin").exists());
+        assert!(!b.root.join("docs/deep").exists(), "the moved folder stayed on B");
         assert_eq!(a.store.bytes_sent(), sent, "a move uploaded bytes");
         assert_eq!(
             b.store.bytes_received(),
@@ -2705,6 +2779,19 @@ mod tests {
             .map(|f| f.path)
             .collect();
         assert!(listed.contains("moved/deep/big.bin") && !listed.contains("docs/deep/big.bin"));
+
+        // A sorts files out of a folder tree and removes it, and deletes
+        // another folder with its files: both folders go on B too.
+        for i in 10..20 {
+            let name = format!("n{i:03}.txt");
+            fs::rename(a.root.join("moved").join(&name), a.root.join(&name)).unwrap();
+        }
+        fs::remove_dir_all(a.root.join("moved")).unwrap();
+        fs::remove_dir_all(a.root.join("docs")).unwrap();
+        sync(&a, &mut sa);
+        sync(&b, &mut sb);
+        same_tree(&a.root, &b.root);
+        assert!(!b.root.join("moved").exists() && !b.root.join("docs").exists());
 
         // 7. Google Drive moves pieces of files through a folder in here, and
         // a browser is still downloading. None of it reaches the bucket or B.

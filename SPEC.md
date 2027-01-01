@@ -63,6 +63,8 @@ Per path, the device remembers at last sync: object `etag`, local `size`, and lo
 | deleted | changed | download again |
 | changed | deleted | upload again |
 
+A folder whose last file was deleted or moved away on another device is removed too, with its emptied parents; a folder that still holds anything except OS junk stays, and so does the watch folder. Folders have no record of their own in the bucket, so a new empty folder appears on other devices only once it holds a file.
+
 An empty listing after a non-empty sync never deletes local files; they upload again. Every approved device may create, edit, rename, and delete (no `can_delete_files`). Files added to the bucket manually sync to every device.
 
 ### Backup folders (`mode = "backup"`)
