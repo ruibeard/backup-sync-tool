@@ -331,6 +331,9 @@ struct Ctx<'a> {
     /// New paths whose server-side move failed or found no stored copy:
     /// they upload, and are not asked again until the app restarts.
     move_failed: Mutex<HashSet<String>>,
+    /// Renames the server refused, old path to new path: the old object stays
+    /// until the file is uploaded under its new path.
+    held_deletes: Mutex<HashMap<String, String>>,
     /// The folder's mode from the last listing.
     backup: AtomicBool,
     /// Folders and names the last scan could not read, and why. Nothing
@@ -363,6 +366,7 @@ impl<'a> Ctx<'a> {
             up_skipped: AtomicU64::new(0),
             cloud_left: AtomicU64::new(0),
             move_failed: Mutex::default(),
+            held_deletes: Mutex::default(),
             backup: AtomicBool::new(false),
             unreadable: Mutex::default(),
             folders_sync: AtomicBool::new(false),
@@ -948,7 +952,9 @@ fn run_plan(
     if let Some(folders) = folders {
         apply_folders(ctx, state, folders, out)?;
     }
-    delete_remote_all(ctx, state, &std::mem::take(&mut plan.remote_deletes), reporter, out)?;
+    let (now, held) = split_held(std::mem::take(&mut plan.remote_deletes), &plan.uploads, ctx);
+    plan.remote_deletes = held;
+    delete_remote_all(ctx, state, &now, reporter, out)?;
 
     // Newest first: what someone just changed goes before a big backlog.
     plan.remote_moves
@@ -967,8 +973,32 @@ fn run_plan(
     plan.downloads.sort_by(|a, b| b.remote.modified.cmp(&a.remote.modified));
     ctx.start_turn(out.listing);
     transfer_all(ctx, state, &plan.downloads, reporter, out)?;
-    // Old keys of moves the server refused; their files are uploaded now.
-    delete_remote_all(ctx, state, &std::mem::take(&mut plan.remote_deletes), reporter, out)
+    // Old keys of moves the server refused, where the new file is up now.
+    let waiting: Vec<Upload> = (plan.uploads.iter())
+        .filter(|u| !is_uploaded(state, u))
+        .cloned()
+        .collect();
+    let (now, held) = split_held(std::mem::take(&mut plan.remote_deletes), &waiting, ctx);
+    out.retry |= !held.is_empty();
+    delete_remote_all(ctx, state, &now, reporter, out)
+}
+
+fn is_uploaded(state: &SyncState, upload: &Upload) -> bool {
+    (state.files.get(&upload.rel))
+        .is_some_and(|t| t.size == upload.local.size && t.mtime_ns == upload.local.mtime_ns)
+}
+
+/// Split deletes in the bucket: those to do now, and those whose file still
+/// waits in `uploads` under its new path. The bucket always keeps one of them.
+fn split_held(deletes: Vec<String>, uploads: &[Upload], ctx: &Ctx) -> (Vec<String>, Vec<String>) {
+    let mut held_deletes = lock(&ctx.held_deletes);
+    let waiting: HashSet<&String> = uploads.iter().map(|u| &u.rel).collect();
+    let (held, now): (Vec<_>, Vec<_>) = (deletes.into_iter())
+        .partition(|from| held_deletes.get(from).is_some_and(|to| waiting.contains(to)));
+    for from in &now {
+        held_deletes.remove(from);
+    }
+    (now, held)
 }
 
 fn delete_remote_all(
@@ -1000,6 +1030,18 @@ fn delete_local_all(
     for rel in paths {
         if ctx.stopping() {
             break;
+        }
+        // Edited since the plan was made: not the file that was deleted
+        // elsewhere. The next round sees the edit and uploads it.
+        let now = safe_join(&ctx.root, rel).and_then(|abs| Local::read(&abs));
+        let edited = now.is_ok_and(|now| {
+            (state.files.get(rel))
+                .is_none_or(|tip| (tip.size, tip.mtime_ns) != (now.size, now.mtime_ns))
+        });
+        if edited {
+            logs::append(&format!("sync: keep {rel}: changed while it was being deleted"));
+            out.retry = true;
+            continue;
         }
         match remove_local_file(&ctx.root, rel) {
             Ok(()) => {
@@ -1520,7 +1562,10 @@ fn move_remote_all(
                     }
                     lock(&ctx.move_failed).insert(u.rel.clone());
                     plan.uploads.push(u.clone());
-                    plan.remote_deletes.extend(m.from.clone());
+                    if let Some(from) = &m.from {
+                        lock(&ctx.held_deletes).insert(from.clone(), u.rel.clone());
+                        plan.remote_deletes.push(from.clone());
+                    }
                 }
             }
         }
@@ -2430,6 +2475,53 @@ mod tests {
         assert_eq!(md5, "900150983cd24fb0d6963f7d28e17f72");
         assert_eq!(size, 3);
         let _ = fs::remove_dir_all(root);
+    }
+
+    fn offline_ctx<'a>(tag: &str, stop: &'a AtomicBool) -> Ctx<'a> {
+        let root = temp_root(tag);
+        fs::create_dir_all(&root).unwrap();
+        Ctx::new(root, SyncApiClient::new("http://127.0.0.1:9", "t"), FileStore::new(), stop)
+    }
+
+    #[test]
+    fn a_file_edited_during_a_delete_is_kept() {
+        let stop = AtomicBool::new(false);
+        let ctx = offline_ctx("edited-delete", &stop);
+        let mut state = SyncState::default();
+        for name in ["same.txt", "edited.txt"] {
+            fs::write(ctx.root.join(name), b"first").unwrap();
+            let tip = Local::read(&ctx.root.join(name)).unwrap().synced("e");
+            state.files.insert(name.into(), tip);
+        }
+        fs::write(ctx.root.join("edited.txt"), b"a newer text").unwrap();
+        let mut out = Outcome::default();
+        let reporter = Reporter::new(Outbox::new(std::sync::mpsc::channel().0));
+        let paths = ["same.txt".to_string(), "edited.txt".to_string()];
+        delete_local_all(&ctx, &mut state, &paths, &reporter, &mut out);
+        assert!(!ctx.root.join("same.txt").exists());
+        assert_eq!(fs::read(ctx.root.join("edited.txt")).unwrap(), b"a newer text");
+        assert!(out.retry && state.files.contains_key("edited.txt"));
+        let _ = fs::remove_dir_all(&ctx.root);
+    }
+
+    #[test]
+    fn a_refused_rename_keeps_the_old_object_until_the_new_one_is_up() {
+        let stop = AtomicBool::new(false);
+        let ctx = offline_ctx("held-delete", &stop);
+        lock(&ctx.held_deletes).insert("old.txt".into(), "new.txt".into());
+        let deletes = || vec!["old.txt".to_string(), "other.txt".to_string()];
+        let uploads = [upload("new.txt", 5)];
+        // Also in a later round, when the rename is not planned as one again.
+        for _ in 0..2 {
+            let (now, held) = split_held(deletes(), &uploads, &ctx);
+            assert_eq!((now, held), (vec!["other.txt".to_string()], vec!["old.txt".to_string()]));
+        }
+        let mut state = SyncState::default();
+        assert!(!is_uploaded(&state, &uploads[0]));
+        state.files.insert("new.txt".into(), uploads[0].local.synced("e"));
+        assert!(is_uploaded(&state, &uploads[0]));
+        assert_eq!(split_held(deletes(), &[], &ctx), (deletes(), vec![]));
+        let _ = fs::remove_dir_all(&ctx.root);
     }
 
     #[test]

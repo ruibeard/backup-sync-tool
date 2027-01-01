@@ -104,8 +104,11 @@ pub(super) fn plan_folders(
             }
             continue;
         }
-        if entry || stays_in_bucket.contains(name) || stays_here.contains(name) {
+        if entry || stays_in_bucket.contains(name) {
             out.both.insert(folder.clone());
+        } else if stays_here.contains(name) {
+            // Its files still have to go up: not on both sides yet. Called
+            // known now, it would look deleted elsewhere if they go first.
         } else if (known || emptied_here.contains(name)) && !in_bucket.contains(name) && !keep_local {
             out.remove_local.push(folder.clone());
         } else {
@@ -285,6 +288,16 @@ mod tests {
             let p = plan(known, &["d"], &[], &["x.txt", "d/a.txt"], &["x.txt"], &deleted_there);
             assert_eq!((p.add_entry, p.remove_local), (vec![], vec!["d".to_string()]));
         }
+    }
+
+    #[test]
+    fn a_folder_whose_files_never_went_up_is_new() {
+        let none = Plan::default();
+        let p = plan(&[], &["d"], &[], &["x.txt", "d/a.txt"], &["x.txt"], &none);
+        assert_eq!(p, FolderPlan::default());
+        // The file is deleted before its upload: the folder is still new.
+        let p = plan(&[], &["d"], &[], &["x.txt"], &["x.txt"], &none);
+        assert_eq!((p.add_entry, p.remove_local), (vec!["d".to_string()], vec![]));
     }
 
     #[test]
