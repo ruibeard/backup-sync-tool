@@ -176,9 +176,6 @@ pub enum Direction {
     Moved,
 }
 
-/// Icon of a delete row. Both apps draw a bin for it: not every font has one.
-pub const BIN: &str = "\u{1F5D1}";
-
 impl Direction {
     const ALL: [Direction; 5] = [
         Direction::Up,
@@ -188,12 +185,17 @@ impl Direction {
         Direction::Moved,
     ];
 
-    /// Arrow for a file that moves, `BIN` for a delete.
+    /// Delete rows are faint: the file is gone.
+    pub fn is_delete(self) -> bool {
+        matches!(self, Direction::DeletedRemote | Direction::DeletedLocal)
+    }
+
+    /// Arrow for a file that moves, a cross for a delete.
     pub fn icon(self) -> &'static str {
         match self {
             Direction::Up => "\u{2191}",
             Direction::Down => "\u{2193}",
-            Direction::DeletedRemote | Direction::DeletedLocal => BIN,
+            Direction::DeletedRemote | Direction::DeletedLocal => "\u{00D7}",
             Direction::Moved => "\u{2192}",
         }
     }

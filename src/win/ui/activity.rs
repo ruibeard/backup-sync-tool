@@ -23,7 +23,9 @@ fn activity_row_height(row: &ActivityRow) -> i32 {
 /// `at` is when the line arrived; rows still running get no time.
 fn activity_row(activity: &Activity, at: u64) -> ActivityRow {
     let (kind, icon) = match activity {
-        // Arrow or bin: green when done, grey while it moves.
+        // A delete is faint, like an info line.
+        Activity::File { dir, .. } if dir.is_delete() => (ActivityKind::Info, dir.icon()),
+        // Arrow: green when done, grey while it moves.
         Activity::File { dir, done: true, .. } => (ActivityKind::Done, dir.icon()),
         Activity::File { dir, .. } | Activity::Waiting { dir, .. } => {
             (ActivityKind::Syncing, dir.icon())
@@ -143,28 +145,6 @@ unsafe fn activity_content_right(rc: &RECT) -> i32 {
     rc.right.saturating_sub(scroll_w.max(16))
 }
 
-/// A bin of 11 by 13 pixels, in lines: Windows 7 has no font with one.
-unsafe fn draw_bin(hdc: HDC, rc: &RECT, color: COLORREF) {
-    let (x, y) = (rc.left, (rc.top + rc.bottom - 13) / 2);
-    let pen = CreatePen(PS_SOLID, 1, color);
-    let old = SelectObject(hdc, pen);
-    // Handle, lid, left side, bottom, right side, two ribs.
-    for (x1, y1, x2, y2) in [
-        (3, 0, 8, 0),
-        (0, 2, 11, 2),
-        (1, 2, 1, 13),
-        (1, 12, 10, 12),
-        (9, 2, 9, 13),
-        (4, 5, 4, 10),
-        (6, 5, 6, 10),
-    ] {
-        let _ = MoveToEx(hdc, x + x1, y + y1, None);
-        let _ = LineTo(hdc, x + x2, y + y2);
-    }
-    SelectObject(hdc, old);
-    let _ = DeleteObject(pen);
-}
-
 unsafe fn draw_activity_row(
     hdc: HDC,
     rc: &RECT,
@@ -221,24 +201,22 @@ unsafe fn draw_activity_row(
     let mut icon_rc = top_line;
     icon_rc.right = icon_rc.left + 16;
     let of_icon = SelectObject(hdc, hf_label);
-    let icon_color = COLORREF(if is_error {
-        C_RED
-    } else if done {
-        C_GREEN
-    } else {
-        C_STATUS_MUTED
-    });
-    if row.icon == crate::app::BIN {
-        draw_bin(hdc, &icon_rc, icon_color);
-    } else {
-        SetTextColor(hdc, icon_color);
-        draw_activity_text(
-            hdc,
-            &mut icon_rc,
-            row.icon,
-            DT_LEFT | DT_VCENTER | DT_SINGLELINE,
-        );
-    }
+    SetTextColor(
+        hdc,
+        COLORREF(if is_error {
+            C_RED
+        } else if done {
+            C_GREEN
+        } else {
+            C_STATUS_MUTED
+        }),
+    );
+    draw_activity_text(
+        hdc,
+        &mut icon_rc,
+        row.icon,
+        DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+    );
 
     let mut label_rc = top_line;
     label_rc.left += 24;

@@ -1316,7 +1316,7 @@ fn show_tray_menu() {
                 crate::app::Direction::Up => "arrow.up",
                 crate::app::Direction::Down => "arrow.down",
                 crate::app::Direction::Moved => "arrow.right",
-                _ => "trash",
+                _ => "xmark",
             };
             let time = crate::app::time_label(*at);
             let item = row_item(mtm, symbol(sym), name, Some((&time, true)), RowAction::Reveal(i));
