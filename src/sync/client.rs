@@ -6,6 +6,7 @@ use super::store::over_live_line;
 use serde::Deserialize;
 use serde_json::json;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 /// One object in the customer folder.
@@ -133,6 +134,8 @@ pub struct SyncApiClient {
     quick_agent: ureq::Agent,
     /// A new connection each time, see `over_live_line`.
     new_agent: ureq::Agent,
+    /// The server knows this app's version.
+    version_told: AtomicBool,
 }
 
 /// `limit` covers a whole request. ureq forgets `timeout_read` on a reused
@@ -158,6 +161,7 @@ impl SyncApiClient {
                 .timeout(Duration::from_secs(300))
                 .max_idle_connections(0)
                 .build(),
+            version_told: AtomicBool::new(false),
         }
     }
 
@@ -181,9 +185,16 @@ impl SyncApiClient {
         .map_err(map_ureq)
     }
 
-    /// Every file in the customer folder, and the folder's mode.
+    /// Every file in the customer folder, and the folder's mode. The first
+    /// one that works also tells the server this app's version.
     pub fn list_files(&self) -> Result<Listing, ApiError> {
-        let resp = self.get(&self.agent, "files")?;
+        let what = if self.version_told.load(Ordering::Relaxed) {
+            "files"
+        } else {
+            concat!("files?app_version=", env!("CARGO_PKG_VERSION"))
+        };
+        let resp = self.get(&self.agent, what)?;
+        self.version_told.store(true, Ordering::Relaxed);
         read_json(resp)
     }
 
@@ -373,6 +384,27 @@ mod tests {
         });
         assert_eq!(rx.recv_timeout(Duration::from_secs(5)), Ok("second request"));
         assert_eq!(result.recv_timeout(Duration::from_secs(5)), Ok(true));
+    }
+
+    #[test]
+    fn the_version_is_told_once() {
+        use std::io::{BufRead, BufReader, Write};
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let api = SyncApiClient::new(&format!("http://{}", server.local_addr().unwrap()), "token");
+        let asked = std::thread::spawn(move || {
+            ["500 Oops", "200 OK", "200 OK"].map(|status| {
+                let (mut socket, _) = server.accept().unwrap();
+                let mut lines = BufReader::new(socket.try_clone().unwrap()).lines();
+                let first = lines.next().unwrap().unwrap();
+                while !lines.next().unwrap().unwrap().is_empty() {}
+                write!(socket, "HTTP/1.1 {status}\r\nConnection: close\r\nContent-Length: 12\r\n\r\n{{\"files\":[]}}").unwrap();
+                first
+            })
+        });
+        assert!(api.list_files().is_err());
+        assert!(api.list_files().is_ok() && api.list_files().is_ok());
+        let told = concat!("GET /api/sync/files?app_version=", env!("CARGO_PKG_VERSION"), " HTTP/1.1");
+        assert_eq!(asked.join().unwrap(), [told, told, "GET /api/sync/files HTTP/1.1"]);
     }
 
     #[test]

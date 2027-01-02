@@ -152,7 +152,7 @@ Authenticated with `Authorization: Bearer <device_token>` (`throttle:sync`, 600 
 
 | Endpoint | Contract |
 | --- | --- |
-| `GET /api/sync/files` | `{files:[{path,size,etag,modified}], mode: "backup"\|"sync", cursor}` (missing `mode` = `sync`; missing `cursor` = a server without a list of changes) |
+| `GET /api/sync/files?app_version=` | `{files:[{path,size,etag,modified}], mode: "backup"\|"sync", cursor}` (missing `mode` = `sync`; missing `cursor` = a server without a list of changes). `app_version` goes only in the first listing that works after the engine starts, so the site knows the version after an update |
 | `GET /api/sync/changes?since=` | `{cursor, reset, old_apps, changes:[{number,path,file,url}]}`: what changed in the bucket after `since` |
 | `POST /api/sync/changed` | `{paths}` → `{numbers}`: this device changed these paths; the server looks in the bucket and writes down what is there |
 | `POST /api/sync/sign` | `{method: GET\|PUT\|DELETE, paths:[…]}` (1..500) → `{urls, expires_in}` (1 h SigV4 `UNSIGNED-PAYLOAD`) |
