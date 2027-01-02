@@ -2,7 +2,7 @@
 //! take work from the `Queue`, and every result comes back as an event. A
 //! small change is planned and sent at once, whatever else is moving.
 
-use super::client::{ApiError, Listing, Method, MoveRequest, RemoteFile};
+use super::client::{ApiError, Change as Remote, Changes, Listing, Method, MoveRequest, RemoteFile};
 use super::folders::{folders_differ, make_folders, plan_folders, remove_emptied_folders, remove_folders};
 use super::index::Index;
 use super::queue::{Lane, Queue, Task, Work, HUGE_BYTES};
@@ -13,6 +13,9 @@ use std::sync::mpsc::{channel, Receiver, RecvTimeoutError};
 
 pub(super) enum Event {
     Listing { asked: Instant, result: Result<Listing, ApiError> },
+    Changes(Result<Changes, ApiError>),
+    /// The server wrote down what this device changed.
+    Told { paths: Vec<String>, result: Result<HashMap<String, u64>, ApiError> },
     Done { task: Task, result: Result<Got, Fail> },
     Disk(Change),
 }
@@ -31,22 +34,34 @@ pub(super) enum Fail {
     Refused,
     /// The file changed on disk meanwhile.
     Changing,
+    /// The file was replaced or deleted in the bucket meanwhile.
+    MovedOn,
     Stopped,
     Other(String),
 }
 
-/// How often the coordinator looks at its clocks.
-const STEP: Duration = Duration::from_millis(100);
-/// A changed path is read when it was quiet this long, or after the longer wait.
-const QUIET: Duration = Duration::from_millis(300);
+/// How often the coordinator looks at its clocks, at least.
+const STEP: Duration = Duration::from_millis(250);
+const SHORT_STEP: Duration = Duration::from_millis(10);
+/// A changed path is read when it was quiet this long, or after the longest wait.
+const QUIET: Duration = Duration::from_millis(80);
+/// The same when a path is gone: many programs save by putting a new file in
+/// place of the old one, and a rename is two events.
+const QUIET_GONE: Duration = Duration::from_millis(300);
 const QUIET_MAX: Duration = Duration::from_secs(5);
 /// Least time between two plans.
-const PLAN_GAP: Duration = Duration::from_millis(200);
+const PLAN_GAP: Duration = Duration::from_millis(50);
 /// The whole folder is walked this often, in case an event was lost.
 const RESCAN: Duration = Duration::from_secs(600);
 const SAVE_GAP: Duration = Duration::from_secs(5);
 const URL_LIFE: Duration = Duration::from_secs(50 * 60);
+const LIST_RETRY: Duration = Duration::from_secs(60);
 const MAX_HOLD: Duration = Duration::from_secs(300);
+/// Least time between two reports of what this device changed.
+const TELL_GAP: Duration = Duration::from_millis(250);
+/// Files found equal on both sides after a crash are reported, unless there
+/// are more: then this is a new pairing.
+const MAX_FOUND: usize = 200;
 
 /// Signed URLs, asked for in batches just before use.
 #[derive(Default)]
@@ -123,16 +138,36 @@ struct Engine<'a> {
     queue: &'a Queue,
     signer: &'a Signer,
     index: Option<Index>,
-    remote: HashMap<String, RemoteFile>,
     /// Folders with an entry in the bucket. `None`: the server does not tell.
     entries: Option<BTreeSet<String>>,
     listed: bool,
     backup: bool,
     offline: bool,
-    /// What this device did in the bucket, and when. A listing asked for
-    /// earlier does not know about it.
-    own: HashMap<String, (Instant, Option<RemoteFile>)>,
-    own_folders: HashMap<String, (Instant, bool)>,
+    /// What is newer than the last listing, by path. A listing asked for
+    /// earlier does not know about it. Folders end in "/".
+    fresh: HashMap<String, Fresh>,
+    /// The change to ask after. `None`: no listing yet, or a server without a
+    /// list of changes.
+    cursor: Option<u64>,
+    /// The listing already holds every change up to this one.
+    base: u64,
+    /// The number of what this device did last, by path. An earlier change
+    /// that arrives late is old.
+    told: HashMap<String, u64>,
+    asking: bool,
+    ask_at: Instant,
+    missed: u32,
+    /// Something changed here or elsewhere at this time.
+    active: Instant,
+    /// The folder's size may have changed since it was last shown.
+    resized: bool,
+    old_apps: bool,
+    telling: bool,
+    tell_at: Instant,
+    /// Changed again while it was being told.
+    again: HashSet<String>,
+    /// The plan each untold path comes from. The newest is told first.
+    tell_rank: HashMap<String, u64>,
     /// Paths with file-system events: first and last time, and whether a
     /// folder there must be read in full.
     touched: HashMap<PathBuf, (Instant, Instant, bool)>,
@@ -158,6 +193,13 @@ struct Engine<'a> {
     checked: u64,
 }
 
+struct Fresh {
+    at: Instant,
+    number: Option<u64>,
+    /// `None`: gone.
+    file: Option<RemoteFile>,
+}
+
 /// Run until the engine stops, or with `until_idle` until both sides are the
 /// same. False: some files failed and wait for another try.
 pub(super) fn run(
@@ -177,7 +219,6 @@ pub(super) fn run(
             (Lane::Edit, u64::MAX, 1),
             (Lane::Rename, u64::MAX, 1),
             (Lane::Lookup, u64::MAX, 2),
-            (Lane::Small, u64::MAX, SMALL_WORKERS),
             (Lane::Big, u64::MAX, BIG_WORKERS),
             (Lane::Big, HUGE_BYTES, 1),
             (Lane::Hash, u64::MAX, HASH_WORKERS - 1),
@@ -194,6 +235,29 @@ pub(super) fn run(
                 });
             }
         }
+        let (small, queue_ref, signer_ref, lines_ref) = (tx.clone(), &queue, &signer, &lines);
+        scope.spawn(move || small_worker(scope, ctx, queue_ref, signer_ref, lines_ref, small));
+        let (ask_changes, questions) = channel::<u64>();
+        let answers = tx.clone();
+        scope.spawn(move || {
+            for since in questions {
+                let _ = answers.send(Event::Changes(ctx.api.changes(since)));
+            }
+        });
+        let (tell, reports) = channel::<Vec<String>>();
+        let answers = tx.clone();
+        scope.spawn(move || {
+            for paths in reports {
+                let result = ctx.api.changed(&paths);
+                let _ = answers.send(Event::Told { paths, result });
+            }
+        });
+        let (warm, colds) = channel::<()>();
+        scope.spawn(move || {
+            for () in colds {
+                ctx.store.warm_up();
+            }
+        });
         let listings = tx.clone();
         scope.spawn(move || {
             for () in asks {
@@ -210,13 +274,24 @@ pub(super) fn run(
             queue: &queue,
             signer: &signer,
             index: None,
-            remote: HashMap::new(),
             entries: None,
             listed: false,
             backup: false,
             offline: false,
-            own: HashMap::new(),
-            own_folders: HashMap::new(),
+            fresh: HashMap::new(),
+            cursor: None,
+            base: 0,
+            told: HashMap::new(),
+            asking: false,
+            ask_at: now,
+            missed: 0,
+            active: now,
+            resized: true,
+            old_apps: false,
+            telling: false,
+            tell_at: now,
+            again: HashSet::new(),
+            tell_rank: HashMap::new(),
             touched: HashMap::new(),
             holds: HashMap::new(),
             seen: HashMap::new(),
@@ -237,12 +312,42 @@ pub(super) fn run(
             saved: now,
             checked: 0,
         };
-        let result = engine.run(rx, &tx, &ask, until_idle, save);
-        drop(ask);
+        let asks = Asks { listing: &ask, changes: &ask_changes, tell: &tell, warm: &warm };
+        let result = engine.run(rx, &tx, &asks, until_idle, save);
+        drop((ask, ask_changes, tell, warm));
         queue.close();
         result
     });
     result
+}
+
+/// Small files go many at a time, but most of the day there are none: each
+/// worker starts the next one while files wait, and the extra ones end.
+fn small_worker<'scope>(
+    scope: &'scope thread::Scope<'scope, '_>,
+    ctx: &'scope Ctx<'scope>,
+    queue: &'scope Queue,
+    signer: &'scope Signer,
+    lines: &'scope Reporter,
+    tx: Sender<Event>,
+) {
+    while let Some(batch) = queue.take(Lane::Small, u64::MAX) {
+        if queue.wants_helper() {
+            let tx = tx.clone();
+            scope.spawn(move || small_worker(scope, ctx, queue, signer, lines, tx));
+        }
+        for (task, result) in work(ctx, queue, signer, lines, batch) {
+            let _ = tx.send(Event::Done { task, result });
+        }
+    }
+}
+
+/// The threads that talk to the server for the coordinator.
+struct Asks<'a> {
+    listing: &'a Sender<()>,
+    changes: &'a Sender<u64>,
+    tell: &'a Sender<Vec<String>>,
+    warm: &'a Sender<()>,
 }
 
 impl Engine<'_> {
@@ -250,7 +355,7 @@ impl Engine<'_> {
         &mut self,
         rx: Receiver<Event>,
         tx: &Sender<Event>,
-        ask: &Sender<()>,
+        asks: &Asks,
         until_idle: bool,
         save: &mut dyn FnMut(&SyncState),
     ) -> Result<bool, ApiError> {
@@ -259,12 +364,13 @@ impl Engine<'_> {
             if self.ctx.stopping() {
                 break Ok(true);
             }
-            let first = match rx.recv_timeout(STEP) {
+            let first = match rx.recv_timeout(self.step(Instant::now())) {
                 Ok(event) => Some(event),
                 Err(RecvTimeoutError::Timeout) => None,
                 Err(RecvTimeoutError::Disconnected) => break Ok(true),
             };
             let mut failed = None;
+            let was_active = self.active;
             for event in first.into_iter().chain(rx.try_iter()) {
                 if let Err(err) = self.event(event, until_idle) {
                     failed = Some(err);
@@ -276,6 +382,9 @@ impl Engine<'_> {
             }
 
             let now = Instant::now();
+            if self.active != was_active && self.listed && !self.offline && self.ctx.store.is_cold() {
+                let _ = asks.warm.send(());
+            }
             self.read_touched(now);
             if now >= self.rescan_at {
                 if watcher.is_none() && !until_idle {
@@ -294,8 +403,9 @@ impl Engine<'_> {
             if self.index.is_some() && !self.listing && now >= self.list_at {
                 self.listing = true;
                 self.asked = Some(now);
-                let _ = ask.send(());
+                let _ = asks.listing.send(());
             }
+            self.talk(asks, now);
             if self.plan_at.is_some_and(|at| now >= at) && now >= self.planned + PLAN_GAP {
                 self.plan_at = None;
                 if self.listed && !self.offline && self.index.is_some() {
@@ -332,6 +442,9 @@ impl Engine<'_> {
         if !self.listed || self.plan_at.is_some() || !self.queue.is_empty() || self.unplanned {
             return false;
         }
+        if self.cursor.is_some() && !self.state.untold.is_empty() {
+            return false;
+        }
         if self.asked.is_some_and(|asked| asked > self.last_change) && !self.listing {
             self.status();
             return true;
@@ -341,6 +454,40 @@ impl Engine<'_> {
             self.list_at = now;
         }
         false
+    }
+
+    /// How long to wait for an event: until something is due.
+    fn step(&self, now: Instant) -> Duration {
+        if !self.touched.is_empty() {
+            return SHORT_STEP;
+        }
+        let ask_at = self.cursor.filter(|_| !self.asking).map(|_| self.ask_at);
+        let tell_at = (self.cursor.is_some() && !self.telling && !self.offline && !self.state.untold.is_empty())
+            .then_some(self.tell_at);
+        let plan_at = self.plan_at.map(|at| at.max(self.planned + PLAN_GAP));
+        (ask_at.into_iter().chain(plan_at).chain(tell_at))
+            .map(|at| at.saturating_duration_since(now))
+            .fold(STEP, Duration::min)
+            .max(Duration::from_millis(1))
+    }
+
+    /// Ask what changed, and tell what this device changed.
+    fn talk(&mut self, asks: &Asks, now: Instant) {
+        let Some(cursor) = self.cursor.filter(|_| self.index.is_some()) else { return };
+        if !self.asking && now >= self.ask_at {
+            self.asking = true;
+            let _ = asks.changes.send(cursor);
+        }
+        if !self.telling && !self.offline && now >= self.tell_at && !self.state.untold.is_empty() {
+            self.telling = true;
+            self.again.clear();
+            let rank = |path: &String| std::cmp::Reverse(self.tell_rank.get(path).copied().unwrap_or(0));
+            let mut paths: Vec<String> = self.state.untold.iter().cloned().collect();
+            // Within one plan by name: a folder's entry before what was in it.
+            paths.sort_by_key(rank);
+            paths.truncate(BATCH_FILES);
+            let _ = asks.tell.send(paths);
+        }
     }
 
     fn plan_in(&mut self, wait: Duration) {
@@ -373,7 +520,25 @@ impl Engine<'_> {
         } else {
             EngineState::Offline
         });
-        self.list_at = Instant::now() + ERROR_BACKOFF;
+        let retry = Instant::now() + ERROR_BACKOFF;
+        if self.cursor.is_some() {
+            self.ask_at = retry;
+        } else {
+            self.list_at = retry;
+        }
+    }
+
+    /// The server answers again.
+    fn online(&mut self) {
+        self.missed = 0;
+        if self.offline {
+            self.offline = false;
+            self.holds.clear();
+            self.signer.down.store(false, Ordering::Release);
+            self.queue.pause(false);
+            self.tell_at = Instant::now();
+            self.plan_in(Duration::ZERO);
+        }
     }
 
     /// Walk the whole folder.
@@ -385,7 +550,7 @@ impl Engine<'_> {
             self.reporter.state(EngineState::Scanning);
         }
         let checked = badges::now_ms();
-        let index = Index::read(&self.ctx.root)?;
+        let index = Index::read(&self.ctx.root, &mut self.state.files)?;
         let known = self.index.as_ref().map(|old| &old.unreadable);
         for (path, reason) in &index.unreadable {
             if !reason.is_empty() && !known.is_some_and(|known| known.contains_key(path)) {
@@ -415,8 +580,13 @@ impl Engine<'_> {
         if self.index.is_none() || self.touched.is_empty() {
             return;
         }
+        if !self.touched.values().any(|(first, last, _)| now >= *last + QUIET || now >= *first + QUIET_MAX) {
+            return;
+        }
+        let gone = self.touched.keys().any(|path| fs::symlink_metadata(path).is_err());
+        let quiet = if gone { QUIET_GONE } else { QUIET };
         let ready: Vec<(PathBuf, bool)> = (self.touched.iter())
-            .filter(|(_, (first, last, _))| now >= *last + QUIET || now >= *first + QUIET_MAX)
+            .filter(|(_, (first, last, _))| now >= *last + quiet || now >= *first + QUIET_MAX)
             .map(|(path, (_, _, deep))| (path.clone(), *deep))
             .collect();
         if ready.is_empty() {
@@ -431,7 +601,7 @@ impl Engine<'_> {
         if let Some(index) = &mut self.index {
             for (path, deep) in ready {
                 self.touched.remove(&path);
-                for rel in index.refresh(&self.ctx.root, &path, deep) {
+                for rel in index.refresh(&mut self.state.files, &self.ctx.root, &path, deep) {
                     // A busy path is compared again when its work ends.
                     changed |= !self.queue.is_busy(&rel) && !matches_state(self.state, index, &rel);
                 }
@@ -451,6 +621,9 @@ impl Engine<'_> {
             Event::Disk(Change::Lost) => self.rescan_at = Instant::now(),
             Event::Disk(Change::Paths(paths)) => {
                 let now = Instant::now();
+                if !paths.is_empty() {
+                    self.at_work(now);
+                }
                 for (path, deep) in paths {
                     let seen = self.touched.entry(path).or_insert((now, now, deep));
                     seen.1 = now;
@@ -462,14 +635,172 @@ impl Engine<'_> {
                 match result {
                     Ok(listing) => self.listed(asked, listing),
                     Err(err) if until_idle || matches!(err, ApiError::Auth(_)) => return Err(err),
+                    // Only the safety check: the list of changes goes on.
+                    Err(err) if self.cursor.is_some() => {
+                        logs::append(&format!("sync: listing failed: {err}"));
+                        self.list_at = Instant::now() + LIST_RETRY;
+                    }
                     Err(err) => self.went_offline(&err),
                 }
             }
+            Event::Changes(result) => {
+                self.asking = false;
+                match result {
+                    Ok(changes) => self.changed(changes),
+                    Err(err @ ApiError::Auth(_)) => return Err(err),
+                    Err(err) => {
+                        // One lost answer is not offline yet.
+                        self.missed += 1;
+                        self.ask_at = Instant::now() + Duration::from_secs(1);
+                        if self.missed > 2 {
+                            self.went_offline(&err);
+                        }
+                    }
+                }
+            }
+            Event::Told { paths, result } => {
+                self.telling = false;
+                self.told(paths, result)?;
+            }
             Event::Done { task, result } => {
                 self.last_change = Instant::now();
+                self.resized = true;
                 let outcome = self.done(&task, result);
                 self.queue.release(&task);
                 outcome?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Something happens: ask for changes more often for a while.
+    fn at_work(&mut self, now: Instant) {
+        self.active = now;
+        if !self.backup && !self.offline {
+            self.ask_at = self.ask_at.min(now + CHANGES_POLL);
+        }
+    }
+
+    /// Take over what changed in the bucket.
+    fn changed(&mut self, answer: Changes) {
+        let now = Instant::now();
+        let wait = if self.backup {
+            BACKUP_CHANGES_POLL
+        } else if now < self.active + AT_WORK {
+            CHANGES_POLL
+        } else {
+            QUIET_CHANGES_POLL
+        };
+        self.ask_at = now + wait;
+        if self.cursor.is_none() || self.index.is_none() {
+            return;
+        }
+        self.online();
+        if answer.old_apps && !self.old_apps {
+            logs::append("sync: a computer with an older app is at work: listing the whole folder more often");
+            self.list_at = self.list_at.min(now + SYNC_POLL);
+        }
+        self.old_apps = answer.old_apps;
+        if answer.reset {
+            logs::append("sync: too much changed to tell one by one: listing the whole folder");
+            self.cursor = None;
+            self.list_at = now;
+            return;
+        }
+        let mut news = false;
+        for change in answer.changes {
+            news |= self.apply(change, now);
+        }
+        // An answer from before the last listing does not turn the time back.
+        let cursor = answer.cursor.max(self.base);
+        if self.cursor.is_some_and(|old| cursor > old) {
+            self.cursor = Some(cursor);
+            // Maybe there is more.
+            self.ask_at = now;
+        }
+        self.told.retain(|_, number| *number > cursor);
+        if news {
+            self.at_work(now);
+            self.plan_in(Duration::ZERO);
+        }
+    }
+
+    /// True when this device did not know it yet.
+    fn apply(&mut self, change: Remote, now: Instant) -> bool {
+        let Remote { number, path, file, url } = change;
+        // Older than the listing, or than what this device did there itself.
+        // What it still has to tell comes back with a number of its own.
+        if number <= self.base
+            || is_ignored_path(path.trim_end_matches('/'))
+            || self.state.untold.contains(&path)
+            || self.told.get(&path).is_some_and(|own| number < *own)
+        {
+            return false;
+        }
+        self.fresh.insert(path.clone(), Fresh { at: now, number: Some(number), file: file.clone() });
+        if path.ends_with('/') {
+            return self.set_folder(&path, file.is_some());
+        }
+        let known = |old: Option<&RemoteFile>| old.map(|f| (f.etag.clone(), f.sent.clone()));
+        let before = known(self.state.files.cloud(&path).as_ref());
+        if let (Some(url), Some(file)) = (url, &file) {
+            if self.state.files.tip(&path).is_none_or(|tip| tip.etag != file.etag) {
+                lock(&self.signer.get).insert(path.clone(), (url, now));
+            }
+        }
+        let differs = before != known(file.as_ref());
+        self.state.files.set_cloud(&path, file);
+        differs
+    }
+
+    /// `path` ends in "/". True when that changed something.
+    fn set_folder(&mut self, path: &str, there: bool) -> bool {
+        let rel = path.trim_end_matches('/');
+        // `None`: a backup folder, or a server that does not tell.
+        let Some(entries) = &mut self.entries else { return false };
+        if there { entries.insert(rel.to_string()) } else { entries.remove(rel) }
+    }
+
+    /// This device changed `path` in the bucket.
+    fn did(&mut self, path: &str, file: Option<RemoteFile>) {
+        self.fresh.insert(path.to_string(), Fresh { at: Instant::now(), number: None, file });
+        // Nobody waits for what a backup folder uploads.
+        if self.cursor.is_some() && !self.backup {
+            self.state.untold.insert(path.to_string());
+            self.again.insert(path.to_string());
+            let plan = self.seen.get(path).copied().unwrap_or(self.plan_no);
+            self.tell_rank.insert(path.to_string(), plan);
+        }
+    }
+
+    fn told(&mut self, paths: Vec<String>, result: Result<HashMap<String, u64>, ApiError>) -> Result<(), ApiError> {
+        let now = Instant::now();
+        self.tell_at = now + TELL_GAP;
+        let numbers = match result {
+            Ok(numbers) => numbers,
+            Err(err @ ApiError::Auth(_)) => return Err(err),
+            Err(err) if err.is_refusal() => {
+                logs::append(&format!("sync: the server refused a report of {} path(s): {err}", paths.len()));
+                HashMap::new()
+            }
+            Err(err) => {
+                logs::append(&format!("sync: report of {} path(s) failed: {err}", paths.len()));
+                self.tell_at = now + ERROR_BACKOFF;
+                return Ok(());
+            }
+        };
+        self.unsaved = true;
+        for path in paths {
+            if self.again.contains(&path) {
+                continue;
+            }
+            self.state.untold.remove(&path);
+            self.tell_rank.remove(&path);
+            if let Some(number) = numbers.get(&path) {
+                if let Some(fresh) = self.fresh.get_mut(&path) {
+                    fresh.number = Some(*number);
+                }
+                self.told.insert(path, *number);
             }
         }
         Ok(())
@@ -481,13 +812,7 @@ impl Engine<'_> {
         if self.index.is_none() {
             return;
         }
-        if self.offline {
-            self.offline = false;
-            self.holds.clear();
-            self.signer.down.store(false, Ordering::Release);
-            self.queue.pause(false);
-            self.plan_in(Duration::ZERO);
-        }
+        self.online();
         self.reporter.upload_only(listing.backup);
         if !self.listed || self.backup != listing.backup {
             logs::append(&format!(
@@ -508,34 +833,41 @@ impl Engine<'_> {
         self.entries = listing.folders.filter(|_| !listing.backup).map(|all| {
             all.into_iter().filter(|f| !is_ignored_path(f)).collect()
         });
-        self.remote = (listing.files.into_iter())
-            .filter(|f| !f.path.ends_with('/') && !is_ignored_path(&f.path))
-            .map(|f| (f.path.clone(), f))
-            .collect();
-        // What this device did after the question wins over the answer.
-        self.own.retain(|_, (at, _)| *at >= asked);
-        for (rel, (_, file)) in &self.own {
-            match file {
-                Some(file) => self.remote.insert(rel.clone(), file.clone()),
-                None => self.remote.remove(rel),
-            };
+        let mut files = listing.files;
+        files.retain(|f| !f.path.ends_with('/') && !is_ignored_path(&f.path));
+        self.state.files.set_clouds(files);
+        // What changed after the question wins over the answer.
+        self.base = listing.cursor.unwrap_or(0);
+        self.cursor = listing.cursor.map(|new| self.cursor.map_or(new, |old| old.max(new)));
+        if self.cursor.is_none() {
+            self.state.untold.clear();
         }
-        self.own_folders.retain(|_, (at, _)| *at >= asked);
-        if let Some(entries) = &mut self.entries {
-            for (rel, (_, there)) in &self.own_folders {
-                if *there { entries.insert(rel.clone()) } else { entries.remove(rel) };
+        let base = self.base;
+        self.fresh.retain(|_, fresh| fresh.at >= asked && fresh.number.is_none_or(|number| number > base));
+        let fresh: Vec<_> = self.fresh.iter().map(|(path, f)| (path.clone(), f.file.clone())).collect();
+        for (path, file) in fresh {
+            if path.ends_with('/') {
+                self.set_folder(&path, file.is_some());
+            } else {
+                self.state.files.set_cloud(&path, file);
             }
         }
         let empty = BTreeMap::new();
         let unreadable = self.index.as_ref().map_or(&empty, |index| &index.unreadable);
-        if remote_differs(&self.remote, self.state, unreadable)
+        if remote_differs(self.state, unreadable)
             || self.entries.as_ref().is_some_and(|entries| {
-                folders_differ(self.state, entries, &self.remote, unreadable, &lock(&ctx.stuck_folders))
+                folders_differ(self.state, entries, unreadable, &lock(&ctx.stuck_folders))
             })
         {
             self.plan_in(Duration::ZERO);
         }
-        self.list_at = Instant::now() + poll_wait(listing.backup, took);
+        self.list_at = Instant::now()
+            + if self.cursor.is_some() && !self.old_apps {
+                SAFETY_POLL
+            } else {
+                poll_wait(listing.backup, took)
+            };
+        give_back_memory();
     }
 
     /// Record one result.
@@ -546,7 +878,6 @@ impl Engine<'_> {
             Err(fail) => return self.failed(task, key, fail),
         };
         self.holds.remove(&key);
-        let now = Instant::now();
         if !matches!(task.work, Work::Hash { .. }) {
             self.unsaved = true;
             self.unplanned = true;
@@ -571,28 +902,36 @@ impl Engine<'_> {
                     modified: String::new(),
                     sent: None,
                 };
-                self.own.insert(u.rel.clone(), (now, Some(file.clone())));
-                self.remote.insert(u.rel.clone(), file);
-                self.state.files.insert(u.rel.clone(), tip);
+                self.did(&u.rel, Some(file.clone()));
+                self.state.files.set_cloud(&u.rel, Some(file));
+                self.state.files.set_tip(&u.rel, Some(tip));
                 if let Work::Rename { from, .. } = &task.work {
-                    self.gone_from_bucket(from, now);
+                    self.gone_from_bucket(from);
                 }
             }
             (Work::Down(d) | Work::Copy(LocalMove { download: d, .. }), Got::Synced(tip)) => {
                 if matches!(task.work, Work::Down(_)) {
                     self.session.down += d.remote.size;
                 }
-                self.state.files.insert(d.rel.clone(), tip);
+                if d.keep_loser {
+                    // Both versions went up again, for the bucket's history.
+                    self.did(&d.rel, Some(d.remote.clone()));
+                }
+                if self.state.files.cloud(&d.rel).is_none_or(|now| now.etag != tip.etag) {
+                    // Replaced or deleted elsewhere since.
+                    self.plan_in(Duration::ZERO);
+                }
+                self.state.files.set_tip(&d.rel, Some(tip));
                 self.reread(&d.rel);
             }
-            (Work::Delete(rel), _) => self.gone_from_bucket(rel, now),
+            (Work::Delete(rel), _) => self.gone_from_bucket(rel),
             (Work::PutFolder(rel), _) => {
-                self.own_folders.insert(rel.clone(), (now, true));
+                self.did(&key, Some(RemoteFile::folder(&key)));
                 self.entries.get_or_insert_with(BTreeSet::new).insert(rel.clone());
                 self.state.folders.insert(rel.clone());
             }
             (Work::DropFolder(rel), _) => {
-                self.own_folders.insert(rel.clone(), (now, false));
+                self.did(&key, None);
                 if let Some(entries) = &mut self.entries {
                     entries.remove(rel);
                 }
@@ -610,16 +949,16 @@ impl Engine<'_> {
         Ok(())
     }
 
-    fn gone_from_bucket(&mut self, rel: &str, now: Instant) {
-        self.state.files.remove(rel);
-        self.remote.remove(rel);
-        self.own.insert(rel.to_string(), (now, None));
+    fn gone_from_bucket(&mut self, rel: &str) {
+        self.state.files.set_tip(rel, None);
+        self.state.files.set_cloud(rel, None);
+        self.did(rel, None);
     }
 
     /// Read a path this device just wrote.
     fn reread(&mut self, rel: &str) {
         if let (Some(index), Ok(abs)) = (&mut self.index, safe_join(&self.ctx.root, rel)) {
-            index.refresh(&self.ctx.root, &abs, true);
+            index.refresh(&mut self.state.files, &self.ctx.root, &abs, true);
         }
     }
 
@@ -656,6 +995,12 @@ impl Engine<'_> {
                 self.reread(&key);
                 Duration::from_secs(2)
             }
+            // The list of changes tells soon what is there now.
+            Fail::MovedOn if self.cursor.is_some() && tries < 10 => Duration::from_millis(300),
+            Fail::MovedOn => {
+                self.list_at = Instant::now();
+                ERROR_BACKOFF
+            }
             Fail::Other(reason) => {
                 logs::append(&format!("sync: {key}: {reason}"));
                 if matches!(task.work, Work::Up(_) | Work::Down(_)) {
@@ -679,37 +1024,36 @@ impl Engine<'_> {
         let Some(mut index) = self.index.take() else { return };
         let ignore = ignore::Ignore::load(&ctx.root);
         let mut skipped: HashSet<String> = index.unreadable.keys().cloned().collect();
-        let before = (self.state.files.len(), self.state.folders.clone());
+        let before = (self.state.files.synced(), self.state.folders.clone());
         if !ignore.is_empty() {
             // Ignored paths drop out of the state too, so they are never deleted.
-            self.state.files.retain(|rel, _| !ignore.matches(rel));
+            self.state.files.forget(|rel| ignore.matched(rel).is_some());
             self.state.folders.retain(|rel| !ignore.matches(rel));
-            self.remote.retain(|rel, _| !ignore.matches(rel));
             if let Some(entries) = &mut self.entries {
                 entries.retain(|rel| !ignore.matches(rel));
             }
         }
-        let (mut files, mut folders) = (Cow::Borrowed(&index.files), Cow::Borrowed(&index.folders));
-        if !ignore.is_empty() {
-            files.to_mut().retain(|rel, _| {
-                let ignored = ignore.matched(rel);
-                skipped.extend(ignored.map(str::to_string));
-                ignored.is_none()
-            });
-            folders.to_mut().retain(|rel| !ignore.matches(rel));
-        }
+        let mut folders = index.folders.clone();
+        folders.retain(|rel| !ignore.matches(rel));
 
-        let busy = self.queue.busy();
-        let mut noted = false;
+        let (busy, reading) = (self.queue.busy(), self.queue.reading());
+        let mut noted = Vec::new();
         let mut plan = make_plan(
-            ctx, self.state, &files, &self.remote, &index.unreadable, &busy, self.backup, &mut noted,
+            ctx, self.state, &index.unreadable, &ignore, &busy, self.backup, &mut noted, &mut skipped,
         );
+        // A file being read may be one of these under a new name.
+        plan.remote_deletes
+            .retain(|rel| !self.state.files.tip(rel).is_some_and(|tip| reading.contains(&tip.size)));
         hold_deletes(&mut plan, &busy, &mut lock(&ctx.held_deletes));
+        if self.plan_no == 0 && self.cursor.is_some() && !self.backup && noted.len() <= MAX_FOUND {
+            // Equal on both sides, and new here: maybe the app ended right
+            // after it sent them. Say it, or the others don't hear of it.
+            self.state.untold.extend(noted.iter().cloned());
+        }
         let folder_plan = self.entries.as_ref().map(|entries| {
-            plan_folders(self.state, &folders, entries, &files, &self.remote, &plan, &index.unreadable, &busy)
+            plan_folders(self.state, &folders, entries, &ignore, &plan, &index.unreadable, &busy)
         });
         let has_folder_plan = folder_plan.is_some();
-        drop((files, folders));
         skipped.extend(lock(&ctx.oversize_logged).iter().cloned());
 
         // Quick work on this computer, at once.
@@ -721,10 +1065,10 @@ impl Engine<'_> {
             let to = m.download.rel.clone();
             match move_local(ctx, &m) {
                 Ok(placed) => {
-                    self.state.files.remove(&m.from);
-                    self.state.files.insert(to.clone(), placed);
-                    index.forget(&m.from);
-                    refresh(&mut index, ctx, &to);
+                    self.state.files.set_tip(&m.from, None);
+                    self.state.files.set_tip(&to, Some(placed));
+                    index.forget(&mut self.state.files, &m.from);
+                    refresh(&mut index, self.state, ctx, &to);
                     self.reporter.badges.done(&to);
                     left.push(m.from);
                     moved.push(to);
@@ -732,7 +1076,7 @@ impl Engine<'_> {
                 Err(err) => {
                     logs::append(&format!("sync: local move {} -> {to} failed: {err}", m.from));
                     lock(&ctx.copy_failed).insert(to);
-                    refresh(&mut index, ctx, &m.from);
+                    refresh(&mut index, self.state, ctx, &m.from);
                     self.plan_in(Duration::ZERO);
                 }
             }
@@ -743,10 +1087,10 @@ impl Engine<'_> {
         self.reporter.finished(Direction::Moved, &moved);
         let (removed, kept) = delete_local_all(ctx, self.state, &plan.local_deletes);
         for rel in &removed {
-            index.forget(rel);
+            index.forget(&mut self.state.files, rel);
         }
         for rel in kept {
-            refresh(&mut index, ctx, &rel);
+            refresh(&mut index, self.state, ctx, &rel);
             self.plan_in(Duration::from_secs(2));
         }
         self.reporter.finished(Direction::DeletedLocal, &removed);
@@ -758,10 +1102,10 @@ impl Engine<'_> {
         }
         if let Some(mut folders) = folder_plan {
             for rel in remove_folders(ctx, &mut folders) {
-                index.forget(&rel);
+                index.forget(&mut self.state.files, &rel);
             }
             for rel in make_folders(ctx, &mut folders) {
-                refresh(&mut index, ctx, &rel);
+                refresh(&mut index, self.state, ctx, &rel);
             }
             for rel in &folders.add_entry {
                 folders.both.remove(rel);
@@ -782,8 +1126,8 @@ impl Engine<'_> {
         tasks.extend(plan.uploads.into_iter().map(Work::Up));
         tasks.extend(plan.downloads.into_iter().map(Work::Down));
         tasks.extend(plan.to_hash.into_iter().filter_map(|rel| {
-            let found = index.files.get(&rel)?;
-            Some(Work::Hash { rel, abs: found.abs.clone(), local: found.local })
+            let (local, abs) = (self.state.files.here(&rel)?, safe_join(&ctx.root, &rel).ok()?);
+            Some(Work::Hash { rel, abs, local })
         }));
 
         // What is new in this plan goes before what already waited.
@@ -821,6 +1165,7 @@ impl Engine<'_> {
             pending.insert(key.clone());
         }
         self.seen = seen;
+        self.resized = true;
         self.holds.retain(|key, _| pending.contains(key));
         if let Some(at) = retry {
             self.plan_in(at - now);
@@ -832,7 +1177,7 @@ impl Engine<'_> {
         }
         self.reporter.badges.planned(self.state.root.clone(), self.checked, pending, skipped);
         self.queue.replace(tasks);
-        self.unsaved |= noted || !left.is_empty() || before != (self.state.files.len(), self.state.folders.clone());
+        self.unsaved |= !noted.is_empty() || !left.is_empty() || before != (self.state.files.synced(), self.state.folders.clone());
         self.index = Some(index);
         self.unplanned = false;
         // A plan over a long list takes time: leave room between two.
@@ -884,7 +1229,10 @@ impl Engine<'_> {
                 self.session = Session::default();
                 self.sent.clear();
                 self.received.clear();
-                self.reporter.folder_size(self.state);
+                if std::mem::take(&mut self.resized) {
+                    self.reporter.folder_size(self.state);
+                    give_back_memory();
+                }
                 self.reporter.state(EngineState::Idle);
                 self.reporter.badges.save(true);
             }
@@ -946,9 +1294,9 @@ impl Engine<'_> {
     }
 }
 
-fn refresh(index: &mut Index, ctx: &Ctx, rel: &str) {
+fn refresh(index: &mut Index, state: &mut SyncState, ctx: &Ctx, rel: &str) {
     if let Ok(abs) = safe_join(&ctx.root, rel) {
-        index.refresh(&ctx.root, &abs, true);
+        index.refresh(&mut state.files, &ctx.root, &abs, true);
     }
 }
 
@@ -958,10 +1306,10 @@ fn matches_state(state: &SyncState, index: &Index, key: &str) -> bool {
         return state.folders.contains(folder) == index.folders.contains(folder);
     }
     if index.folders.contains(key) || state.folders.contains(key) {
-        return state.folders.contains(key) == index.folders.contains(key) && !state.files.contains_key(key);
+        return state.folders.contains(key) == index.folders.contains(key) && state.files.tip(key).is_none();
     }
-    match (state.files.get(key), index.files.get(key)) {
-        (Some(tip), Some(found)) => (tip.size, tip.mtime_ns) == (found.local.size, found.local.mtime_ns),
+    match (state.files.tip(key), state.files.here(key)) {
+        (Some(tip), Some(found)) => (tip.size, tip.mtime_ns) == (found.size, found.mtime_ns),
         // Mtime 0: a backup folder noted it, it is not here.
         (Some(tip), None) => tip.mtime_ns == 0,
         (None, None) => true,
@@ -1035,6 +1383,7 @@ fn transfer<J: Job>(ctx: &Ctx, queue: &Queue, signer: &Signer, lines: &Reporter,
         }
         Err(_) if ctx.stopping() => Err(Fail::Stopped),
         Err(err) if err == CHANGING => Err(Fail::Changing),
+        Err(err) if J::METHOD == Method::Get && bucket_moved_on(&err) => Err(Fail::MovedOn),
         Err(err) => Err(api_error.take().map_or(Fail::Other(err), Fail::Api)),
     }
 }

@@ -35,7 +35,7 @@ Branches: active development in `backup-sync-tool` happens on `main` (`old-main`
 
 | System | Responsibility |
 | --- | --- |
-| Laravel | QR pairing approve/deny, device tokens, revoke, folder kind (`backup` \| `sync`), bucket listing, presigned URLs, server-side copy/move, operator file view & 30-day version restore. No file records in DB |
+| Laravel | QR pairing approve/deny, device tokens, revoke, folder kind (`backup` \| `sync`), bucket listing, presigned URLs, server-side copy/move, operator file view & 30-day version restore. The DB keeps no file records, only a 7-day list of changes |
 | Object store | Whole files under real paths; S3 bucket versioning keeps 30-day history |
 | Desktop | Watch local folder, list bucket, 3-way compare with per-device local state, transfer changed files directly via signed URLs, report live status and 24-hour activity |
 
@@ -65,7 +65,7 @@ Per path, the device remembers at last sync: object `etag`, local `size`, and lo
 
 Folders sync like files, in sync folders only. In the bucket a folder exists when a file is under it, or when it has an entry of its own: an empty object `{path}/`, which the desktop makes for a folder without files and deletes with the folder (`sync/files` lists them as `folders`; `src/sync/folders.rs`). The device remembers the folders that were on both sides. New, renamed, emptied and deleted folders follow on every device. A folder deleted elsewhere is removed here only when nothing but OS junk is left in it. With a server that sends no `folders`, a folder goes when its last file was deleted or moved away on another device.
 
-Transfers never hold up a change. One coordinator (`src/sync/engine.rs`) owns the state and never waits: it compares both sides, does renames, deletes and folders on this computer at once, and queues the rest (`src/sync/queue.rs`). Workers take it in separate lanes: bucket deletes and folder entries, bucket renames, copies from history, small files (32), big files (2, and 1 more for files up to 512 MB) and hashing. What is new in a plan goes before what already waited. A path with a worker is left out of every plan until its result is recorded. The list of local files (`src/sync/index.rs`) follows file-system events; the whole folder is walked at start, after lost events, and every 10 minutes. What this device did after it asked for a listing wins over that listing. Before a delete in the bucket the file is looked up on disk again, and a local file that changed since the last sync is never deleted.
+Transfers never hold up a change. One coordinator (`src/sync/engine.rs`) owns the state and never waits: it compares both sides, does renames, deletes and folders on this computer at once, and queues the rest (`src/sync/queue.rs`). Workers take it in separate lanes: bucket deletes and folder entries, bucket renames, copies from history, small files (32), big files (2, and 1 more for files up to 512 MB) and hashing. What is new in a plan goes before what already waited. A path with a worker is left out of every plan until its result is recorded. The list of local files (`src/sync/index.rs`) follows file-system events; the whole folder is walked at start, after lost events, and every 10 minutes. What changed after it asked for a listing wins over that listing. Before a delete in the bucket the file is looked up on disk again, and a local file that changed since the last sync is never deleted.
 
 An empty listing after a non-empty sync never deletes local files; they upload again. Every approved device may create, edit, rename, and delete (no `can_delete_files`). Files added to the bucket manually sync to every device.
 
@@ -152,14 +152,16 @@ Authenticated with `Authorization: Bearer <device_token>` (`throttle:sync`, 600 
 
 | Endpoint | Contract |
 | --- | --- |
-| `GET /api/sync/files` | `{files:[{path,size,etag,modified}], mode: "backup"\|"sync"}` (missing `mode` = `sync`) |
+| `GET /api/sync/files` | `{files:[{path,size,etag,modified}], mode: "backup"\|"sync", cursor}` (missing `mode` = `sync`; missing `cursor` = a server without a list of changes) |
+| `GET /api/sync/changes?since=` | `{cursor, reset, old_apps, changes:[{number,path,file,url}]}`: what changed in the bucket after `since` |
+| `POST /api/sync/changed` | `{paths}` → `{numbers}`: this device changed these paths; the server looks in the bucket and writes down what is there |
 | `POST /api/sync/sign` | `{method: GET\|PUT\|DELETE, paths:[…]}` (1..500) → `{urls, expires_in}` (1 h SigV4 `UNSIGNED-PAYLOAD`) |
 | `POST /api/sync/move` | `{moves:[{from?,to,etag}]}` (1..100) → `{results:[{etag}\|{error}]}` |
 | `POST /api/sync/disconnect` | Revokes the calling device |
 
 Engine behavior:
 1. Starts on launch (if paired and not paused), after pair approval, and after saving a watch folder.
-2. The FS watcher names the changed paths; they are read after 0.3 s of quiet and planned at once. The bucket is listed every 4 s in sync folders and 60 s in backup folders (slower when the listing itself is slow: three times its length, 120 s at most). Pause, Disconnect and a folder change stop the engine without blocking the window; the next engine starts once the stopped one has ended.
+2. The FS watcher names the changed paths; they are read after 0.08 s of quiet (0.3 s when one is gone, for programs that save by replacing the file) and planned at once. The device asks the server for changes about three times a second in sync folders, once a second when nothing changed for 5 minutes, and every 10 s in backup folders, and reports its own right after the bucket has them. Each change has a number: one that is older than the listing, or than what this device did to that path itself, is skipped. What was not reported yet is saved and reported after a restart. The whole bucket is listed at start, on `reset`, and every 15 minutes; with `old_apps`, or a server without a list of changes, every 4 s in sync folders and 60 s in backup folders (slower when the listing itself is slow: three times its length, 120 s at most). Pause, Disconnect and a folder change stop the engine without blocking the window; the next engine starts once the stopped one has ended.
 3. URLs are signed in batches of ≤200 files just before use. Parallel workers: **32** for small files, **2** (+1 up to 512 MB) for files from 32 MB (each download uses ranged parallel GET), **4** for streaming MD5; the activity list shows the percent of each moving file and keeps those rows on top.
 4. Downloads stream to `.{name}.bst-tmp`, verify size + MD5, then atomically rename; files modified mid-transfer are compared again and retried. A folder that can't be read is shown and skipped, and nothing in it counts as deleted.
 

@@ -1,8 +1,11 @@
-//! Blocking client for the two sync endpoints: list the customer folder and
-//! sign URLs. Laravel keeps no file records; the bucket is the index.
+//! Blocking client for the sync endpoints: list the customer folder, ask what
+//! changed since, say what this device changed, and sign URLs. The bucket is
+//! the index; Laravel keeps only a short list of changes.
 
+use super::store::over_live_line;
 use serde::Deserialize;
 use serde_json::json;
+use std::collections::HashMap;
 use std::time::Duration;
 
 /// One object in the customer folder.
@@ -20,8 +23,15 @@ pub struct RemoteFile {
     pub sent: Option<String>,
 }
 
+impl RemoteFile {
+    /// The entry of a folder itself: an empty object.
+    pub fn folder(path: &str) -> Self {
+        Self { path: path.into(), size: 0, etag: String::new(), modified: String::new(), sent: None }
+    }
+}
+
 /// The customer folder: its files, and whether it is a backup folder.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Deserialize)]
 pub struct Listing {
     pub files: Vec<RemoteFile>,
     /// Folders with an entry of their own, so they exist without files.
@@ -29,7 +39,35 @@ pub struct Listing {
     pub folders: Option<Vec<String>>,
     /// Backup folder: this device downloads only files uploaded on the site,
     /// and a file deleted here stays in the bucket.
+    #[serde(default, rename = "mode", deserialize_with = "is_backup")]
     pub backup: bool,
+    /// The newest change when the listing began. `None`: a server without a
+    /// list of changes.
+    pub cursor: Option<u64>,
+}
+
+/// What the bucket holds at one path since change `number`.
+#[derive(Debug, Clone, Deserialize)]
+pub struct Change {
+    pub number: u64,
+    /// Ends in "/" for a folder's own entry.
+    pub path: String,
+    /// `None`: it is gone.
+    pub file: Option<RemoteFile>,
+    /// A signed GET URL, so the download needs no extra request.
+    pub url: Option<String>,
+}
+
+/// The changes after a cursor, in order.
+#[derive(Debug, Clone, Deserialize)]
+pub struct Changes {
+    /// Ask again after this one.
+    pub cursor: u64,
+    /// The list does not go back that far: read the whole folder.
+    pub reset: bool,
+    /// A device with an older app is at work. It does not say what it changes.
+    pub old_apps: bool,
+    pub changes: Vec<Change>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -91,6 +129,10 @@ pub struct SyncApiClient {
     agent: ureq::Agent,
     /// Moves copy inside the store; a batch of big files takes minutes.
     slow_agent: ureq::Agent,
+    /// Short questions, many times a minute, on a connection that stays open.
+    quick_agent: ureq::Agent,
+    /// A new connection each time, see `over_live_line`.
+    new_agent: ureq::Agent,
 }
 
 /// `limit` covers a whole request. ureq forgets `timeout_read` on a reused
@@ -99,6 +141,7 @@ fn agent(limit: Duration) -> ureq::Agent {
     ureq::AgentBuilder::new()
         .timeout_connect(Duration::from_secs(8))
         .timeout(limit)
+        .max_idle_connections_per_host(4)
         .build()
 }
 
@@ -109,37 +152,59 @@ impl SyncApiClient {
             token: device_token.to_string(),
             agent: agent(Duration::from_secs(300)),
             slow_agent: agent(Duration::from_secs(900)),
+            quick_agent: agent(Duration::from_secs(20)),
+            new_agent: ureq::AgentBuilder::new()
+                .timeout_connect(Duration::from_secs(8))
+                .timeout(Duration::from_secs(300))
+                .max_idle_connections(0)
+                .build(),
         }
+    }
+
+    fn get(&self, kept: &ureq::Agent, what: &str) -> Result<ureq::Response, ApiError> {
+        let (url, auth) = (format!("{}/api/sync/{what}", self.base), format!("Bearer {}", self.token));
+        over_live_line(kept, &self.new_agent, |agent| agent.get(&url).set("Authorization", &auth).call())
+            .map_err(map_ureq)
+    }
+
+    /// Only for requests that do no harm when they arrive twice.
+    fn post(&self, kept: &ureq::Agent, what: &str, body: &serde_json::Value) -> Result<ureq::Response, ApiError> {
+        let (url, auth) = (format!("{}/api/sync/{what}", self.base), format!("Bearer {}", self.token));
+        let body = body.to_string();
+        over_live_line(kept, &self.new_agent, |agent| {
+            agent
+                .post(&url)
+                .set("Authorization", &auth)
+                .set("Content-Type", "application/json")
+                .send_string(&body)
+        })
+        .map_err(map_ureq)
     }
 
     /// Every file in the customer folder, and the folder's mode.
     pub fn list_files(&self) -> Result<Listing, ApiError> {
-        let resp = self
-            .agent
-            .get(&format!("{}/api/sync/files", self.base))
-            .set("Authorization", &format!("Bearer {}", self.token))
-            .call()
-            .map_err(map_ureq)?;
-        let parsed = read_json(resp)?;
-        Ok(Listing {
-            files: parse_files(&parsed)?,
-            folders: parsed
-                .get("folders")
-                .and_then(|list| serde_json::from_value(list.clone()).ok()),
-            backup: parsed.get("mode").and_then(|m| m.as_str()) == Some("backup"),
-        })
+        let resp = self.get(&self.agent, "files")?;
+        read_json(resp)
+    }
+
+    /// What changed in the bucket after change `since`.
+    pub fn changes(&self, since: u64) -> Result<Changes, ApiError> {
+        let resp = self.get(&self.quick_agent, &format!("changes?since={since}"))?;
+        read_json(resp)
+    }
+
+    /// Say that this device changed these paths in the bucket. The server
+    /// looks there itself, and answers with the number of each change.
+    pub fn changed(&self, paths: &[String]) -> Result<HashMap<String, u64>, ApiError> {
+        let resp = self.post(&self.quick_agent, "changed", &json!({ "paths": paths }))?;
+        let numbers = read_json::<serde_json::Value>(resp)?.get("numbers").cloned().unwrap_or_default();
+        serde_json::from_value(numbers).map_err(|e| ApiError::Other(format!("numbers: {e}")))
     }
 
     /// Presigned URLs for one method, one per path, in request order.
     pub fn sign(&self, method: Method, paths: &[String]) -> Result<Vec<String>, ApiError> {
-        let body = json!({ "method": method.as_str(), "paths": paths });
-        let resp = self
-            .agent
-            .post(&format!("{}/api/sync/sign", self.base))
-            .set("Authorization", &format!("Bearer {}", self.token))
-            .set("Content-Type", "application/json")
-            .send_string(&body.to_string())
-            .map_err(map_ureq)?;
+        let body = json!({ "method": method.as_str(), "paths": paths, "reports": true });
+        let resp = self.post(&self.quick_agent, "sign", &body)?;
         signed_urls(&read_json(resp)?, paths.len())
     }
 
@@ -196,12 +261,8 @@ fn move_results(
         .collect())
 }
 
-fn parse_files(parsed: &serde_json::Value) -> Result<Vec<RemoteFile>, ApiError> {
-    let files = parsed
-        .get("files")
-        .cloned()
-        .ok_or_else(|| ApiError::Other("response without files".into()))?;
-    serde_json::from_value(files).map_err(|e| ApiError::Other(format!("files: {e}")))
+fn is_backup<'de, D: serde::Deserializer<'de>>(mode: D) -> Result<bool, D::Error> {
+    Ok(Option::<String>::deserialize(mode)?.as_deref() == Some("backup"))
 }
 
 /// Read `urls` from a response; it must hold exactly `expected` strings.
@@ -239,7 +300,7 @@ fn map_ureq(err: ureq::Error) -> ApiError {
     }
 }
 
-fn read_json(resp: ureq::Response) -> Result<serde_json::Value, ApiError> {
+fn read_json<T: serde::de::DeserializeOwned>(resp: ureq::Response) -> Result<T, ApiError> {
     // Not `into_string`: it stops at 10 MB, about 60,000 files.
     let body = std::io::BufReader::new(resp.into_reader());
     serde_json::from_reader(body).map_err(|e| ApiError::Other(format!("json: {e}")))
@@ -255,12 +316,30 @@ mod tests {
             { "path": "a/b.txt", "size": 3, "etag": "abc", "modified": "2026-01-02T03:04:05.000Z" },
             { "path": "c.txt", "size": 3, "etag": "abc", "modified": "2026-01-02T03:04:05.000Z", "sent": "T1" }
         ]});
-        let files = parse_files(&body).unwrap();
+        let parse = |body: &serde_json::Value| serde_json::from_value::<Listing>(body.clone());
+        let listing = parse(&body).unwrap();
+        assert!(!listing.backup && listing.folders.is_none() && listing.cursor.is_none());
+        let files = listing.files;
         assert_eq!(files[0].path, "a/b.txt");
         assert_eq!(files[0].size, 3);
         assert_eq!(files[0].sent, None);
         assert_eq!(files[1].sent.as_deref(), Some("T1"));
-        assert!(parse_files(&json!({})).is_err());
+        assert!(parse(&json!({})).is_err());
+        let backup = parse(&json!({ "files": [], "folders": ["a"], "mode": "backup", "cursor": 5 })).unwrap();
+        assert_eq!((backup.backup, backup.folders, backup.cursor), (true, Some(vec!["a".to_string()]), Some(5)));
+    }
+
+    #[test]
+    fn parses_changes() {
+        let body = json!({ "cursor": 9, "reset": false, "old_apps": false, "changes": [
+            { "number": 8, "path": "a.txt", "url": "https://s/a",
+              "file": { "path": "a.txt", "size": 1, "etag": "e", "modified": "2026-01-02T03:04:05.000Z" } },
+            { "number": 9, "path": "old/", "file": null, "url": null }
+        ]});
+        let got: Changes = serde_json::from_value(body).unwrap();
+        assert_eq!((got.cursor, got.changes[0].number), (9, 8));
+        assert_eq!(got.changes[0].file.as_ref().unwrap().etag, "e");
+        assert!(got.changes[1].file.is_none() && got.changes[1].url.is_none());
     }
 
     #[test]
@@ -300,7 +379,7 @@ mod tests {
     fn long_file_lists_are_read_whole() {
         let body = format!(r#"{{"files":[],"pad":"{}"}}"#, "x".repeat(11 * 1024 * 1024));
         let resp = ureq::Response::new(200, "OK", &body).unwrap();
-        assert!(read_json(resp).is_ok());
+        assert!(read_json::<serde_json::Value>(resp).is_ok());
     }
 
     #[test]

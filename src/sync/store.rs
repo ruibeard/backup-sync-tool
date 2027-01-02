@@ -38,6 +38,8 @@ pub struct FileStore {
     sent: Arc<AtomicU64>,
     /// Set when the engine stops: transfers in flight end at the next read.
     stop: Arc<AtomicBool>,
+    /// Where the files are, and when a connection to it was last used.
+    line: Arc<std::sync::Mutex<(String, Option<std::time::Instant>)>>,
     /// Files moving now: bytes moved so far, size, and whether it goes up.
     files: Arc<Mutex<HashMap<String, (Arc<AtomicU64>, u64, bool)>>>,
     /// Counter of the one file this handle moves (see `for_file`).
@@ -66,6 +68,25 @@ impl<R: Read> Read for Counting<R> {
     }
 }
 
+/// A kept connection may be dead: the other end cut it, and ureq then returns
+/// an error for each one it kept. When a request fails at once, send it again
+/// over a new connection.
+pub(super) fn over_live_line(
+    kept: &ureq::Agent,
+    new: &ureq::Agent,
+    mut send: impl FnMut(&ureq::Agent) -> Result<ureq::Response, ureq::Error>,
+) -> Result<ureq::Response, ureq::Error> {
+    let started = std::time::Instant::now();
+    match send(kept) {
+        Err(ureq::Error::Transport(t))
+            if t.kind() == ureq::ErrorKind::Io && started.elapsed() < Duration::from_secs(2) =>
+        {
+            send(new)
+        }
+        other => other,
+    }
+}
+
 /// How long one request may take: a lost reply ends, a slow line (4 KB/s for
 /// each file) still finishes.
 fn time_limit(bytes: u64) -> Duration {
@@ -89,8 +110,38 @@ impl FileStore {
             moved: Arc::new(AtomicU64::new(0)),
             sent: Arc::new(AtomicU64::new(0)),
             stop: Arc::new(AtomicBool::new(false)),
+            line: Arc::default(),
             files: Arc::default(),
             file: None,
+        }
+    }
+
+    fn used(&self, url: &str) {
+        let end = url.find("://").and_then(|at| url[at + 3..].find('/').map(|len| at + 3 + len));
+        let host = &url[..end.unwrap_or(url.len())];
+        let mut line = super::lock(&self.line);
+        if line.0 != host {
+            line.0 = host.to_string();
+        }
+        line.1 = Some(std::time::Instant::now());
+    }
+
+    /// True when the store has probably closed the connections since the last
+    /// file.
+    pub fn is_cold(&self) -> bool {
+        let line = super::lock(&self.line);
+        !line.0.is_empty() && line.1.is_none_or(|at| at.elapsed() > Duration::from_secs(10))
+    }
+
+    /// Connect again before the file is ready to go: that saves the wait.
+    pub fn warm_up(&self) {
+        let host = super::lock(&self.line).0.clone();
+        self.used(&host);
+        // The answer does not matter, but must be read to keep the connection.
+        if let Ok(resp) | Err(ureq::Error::Status(_, resp)) =
+            self.agent.get(&format!("{host}/")).timeout(Duration::from_secs(5)).call()
+        {
+            let _ = resp.into_string();
         }
     }
 
@@ -175,25 +226,25 @@ impl FileStore {
 
     /// Stream `path` to the store with one PUT. Returns the new ETag.
     pub fn put_file(&self, url: &str, path: &Path) -> Result<String, String> {
-        self.restart_file();
-        let file = fs::File::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
-        let len = file
-            .metadata()
+        let len = fs::metadata(path)
             .map_err(|e| format!("stat {}: {e}", path.display()))?
             .len();
         if len > MAX_FILE_BYTES {
             return Err(format!("{} is larger than 5 GiB", path.display()));
         }
-        let request = if len < RANGED_MIN_BYTES {
-            self.agent.put(url).timeout(time_limit(len))
-        } else {
-            self.big_agent.put(url)
+        let small = len < RANGED_MIN_BYTES;
+        self.used(url);
+        let send = |agent: &ureq::Agent| {
+            self.restart_file();
+            let file = fs::File::open(path)?;
+            let request = if small { agent.put(url).timeout(time_limit(len)) } else { agent.put(url) };
+            request
+                .set("Content-Type", "application/octet-stream")
+                .set("Content-Length", &len.to_string())
+                // `take` keeps the body at the declared length if the file grows.
+                .send(self.counting_sent(file.take(len)))
         };
-        let resp = request
-            .set("Content-Type", "application/octet-stream")
-            .set("Content-Length", &len.to_string())
-            // `take` keeps the body at the declared length if the file grows.
-            .send(self.counting_sent(file.take(len)))
+        let resp = if small { over_live_line(&self.agent, &self.big_agent, send) } else { send(&self.big_agent) }
             .map_err(|e| map_ureq_err("file PUT", e))?;
         match resp.header("etag").map(|v| v.trim().trim_matches('"')) {
             Some(etag) if !etag.is_empty() => Ok(etag.to_string()),
@@ -204,7 +255,7 @@ impl FileStore {
 
     /// Make the empty object that stands for a folder.
     pub fn put_folder(&self, url: &str) -> Result<(), String> {
-        match self.agent.put(url).timeout(time_limit(0)).send_bytes(&[]) {
+        match over_live_line(&self.agent, &self.big_agent, |agent| agent.put(url).timeout(time_limit(0)).send_bytes(&[])) {
             Ok(_) => Ok(()),
             Err(e) => Err(map_ureq_err("folder PUT", e)),
         }
@@ -212,7 +263,7 @@ impl FileStore {
 
     /// Delete one object. A missing object counts as deleted.
     pub fn delete(&self, url: &str) -> Result<(), String> {
-        match self.agent.delete(url).timeout(time_limit(0)).call() {
+        match over_live_line(&self.agent, &self.big_agent, |agent| agent.delete(url).timeout(time_limit(0)).call()) {
             Ok(_) | Err(ureq::Error::Status(404, _)) => Ok(()),
             Err(e) => Err(map_ureq_err("file DELETE", e)),
         }
@@ -229,11 +280,8 @@ impl FileStore {
         md5_hex: &str,
     ) -> Result<(), String> {
         self.restart_file();
-        let resp = self
-            .agent
-            .get(url)
-            .timeout(time_limit(size))
-            .call()
+        self.used(url);
+        let resp = over_live_line(&self.agent, &self.big_agent, |agent| agent.get(url).timeout(time_limit(size)).call())
             .map_err(|e| map_ureq_err("file GET", e))?;
         let result = stream_to_file(self.counting(resp.into_reader()), dest_tmp, size, md5_hex);
         if result.is_err() {
@@ -310,12 +358,9 @@ impl FileStore {
 
     /// Write bytes `start..=end` of the object into `file` at the same offset.
     fn get_range(&self, url: &str, file: &fs::File, start: u64, end: u64) -> Result<(), String> {
-        let resp = self
-            .agent
-            .get(url)
-            .timeout(time_limit(end - start))
-            .set("Range", &format!("bytes={start}-{end}"))
-            .call()
+        let range = format!("bytes={start}-{end}");
+        let get = |agent: &ureq::Agent| agent.get(url).timeout(time_limit(end - start)).set("Range", &range).call();
+        let resp = over_live_line(&self.agent, &self.big_agent, get)
             .map_err(|e| map_ureq_err("file GET range", e))?;
         if resp.status() != 206 {
             return Err(format!(
@@ -417,10 +462,13 @@ fn map_ureq_err(op: &str, err: ureq::Error) -> String {
             format!("{op} HTTP {code}: {snippet}")
         }
         // Signed URLs carry a signature; never put the URL in a log line.
-        ureq::Error::Transport(t) => match t.message() {
-            Some(msg) => format!("{op}: {}: {msg}", t.kind()),
-            None => format!("{op}: {}", t.kind()),
-        },
+        ureq::Error::Transport(t) => {
+            let cause = std::error::Error::source(&t).map(|cause| cause.to_string());
+            match t.message().map(str::to_string).or(cause) {
+                Some(why) => format!("{op}: {}: {why}", t.kind()),
+                None => format!("{op}: {}", t.kind()),
+            }
+        }
     }
 }
 

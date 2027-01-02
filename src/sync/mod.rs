@@ -18,6 +18,7 @@ mod pool;
 mod queue;
 mod state;
 mod store;
+mod table;
 mod watch;
 
 use crate::app::{Activity, AppCommand, Direction, EngineState, EngineStatus, Transfer};
@@ -25,9 +26,8 @@ use crate::config::{self, Config};
 use crate::logs;
 use badges::Badges;
 use client::{ApiError, Method, RemoteFile, SyncApiClient};
-use index::Files;
+use ignore::Ignore;
 use state::{state_path, SyncState, Synced};
-use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -37,6 +37,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 use store::{hash_file, FileStore, MAX_FILE_BYTES};
+use table::Entry;
 
 /// Temp files (downloads in progress) end with this.
 const TEMP_SUFFIX: &str = ".bst-tmp";
@@ -84,6 +85,15 @@ fn is_ignored_path(rel: &str) -> bool {
 const SYNC_POLL: Duration = Duration::from_secs(4);
 const BACKUP_POLL: Duration = Duration::from_secs(60);
 const MAX_POLL: Duration = Duration::from_secs(120);
+/// With a list of changes the whole bucket is only listed this often, in case
+/// something changed without being told.
+const SAFETY_POLL: Duration = Duration::from_secs(15 * 60);
+/// Wait between two questions for changes: short while something happens here
+/// or elsewhere, longer after that, to spare the server.
+const CHANGES_POLL: Duration = Duration::from_millis(250);
+const QUIET_CHANGES_POLL: Duration = Duration::from_secs(1);
+const AT_WORK: Duration = Duration::from_secs(5 * 60);
+const BACKUP_CHANGES_POLL: Duration = Duration::from_secs(10);
 /// How often folders that can't be read are tried again.
 const UNREADABLE_RESCAN: Duration = Duration::from_secs(300);
 const ERROR_BACKOFF: Duration = Duration::from_secs(5);
@@ -290,7 +300,7 @@ impl Reporter {
 
     /// Files and bytes in the folder, sent only when they change.
     fn folder_size(&mut self, state: &SyncState) {
-        let size = state.on_disk();
+        let size = state.files.on_disk();
         if self.last_size == Some(size) {
             return;
         }
@@ -362,6 +372,32 @@ impl<'a> Ctx<'a> {
 
     fn stopping(&self) -> bool {
         self.stop.load(Ordering::Acquire)
+    }
+}
+
+/// A long list or a burst of files takes memory for a moment. Give it back to
+/// the system, which the allocator does not do by itself.
+fn give_back_memory() {
+    #[cfg(target_os = "macos")]
+    unsafe {
+        extern "C" {
+            fn malloc_zone_pressure_relief(zone: *mut std::ffi::c_void, goal: usize) -> usize;
+        }
+        malloc_zone_pressure_relief(std::ptr::null_mut(), 0);
+    }
+    #[cfg(windows)]
+    unsafe {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetProcessHeap() -> *mut std::ffi::c_void;
+            fn HeapCompact(heap: *mut std::ffi::c_void, flags: u32) -> usize;
+            fn HeapSetInformation(heap: *mut std::ffi::c_void, class: i32, info: *const u32, len: usize) -> i32;
+        }
+        // HeapOptimizeResources, version 1. Windows 7 says no, and that is fine.
+        const OPTIMIZE: i32 = 3;
+        let info = [1u32, 0];
+        HeapSetInformation(std::ptr::null_mut(), OPTIMIZE, info.as_ptr(), std::mem::size_of_val(&info));
+        HeapCompact(GetProcessHeap(), 0);
     }
 }
 
@@ -537,18 +573,8 @@ fn backup_only(decision: Decision, newly_sent: bool) -> Decision {
 
 /// True when the listing differs from the state: a quiet round then has
 /// something to do even without a local change.
-fn remote_differs(
-    remote: &HashMap<String, RemoteFile>,
-    state: &SyncState,
-    unreadable: &BTreeMap<String, String>,
-) -> bool {
-    remote.keys().filter(|path| !under(path, unreadable)).count()
-        != state.files.keys().filter(|path| !under(path, unreadable)).count()
-        || remote.iter().any(|(path, file)| {
-            let tip = state.files.get(path);
-            (tip.map(|t| &t.etag) != Some(&file.etag) || newly_sent(tip, Some(file)))
-                && !under(path, unreadable)
-        })
+fn remote_differs(state: &SyncState, unreadable: &BTreeMap<String, String>) -> bool {
+    state.files.cloud_differs().any(|path| !under(&path, unreadable))
 }
 
 /// True when the path, or a folder above it, could not be read.
@@ -638,7 +664,7 @@ fn delete_local_all(ctx: &Ctx, state: &mut SyncState, paths: &[String]) -> (Vec<
         // elsewhere. The next plan sees the edit and uploads it.
         let now = safe_join(&ctx.root, rel).and_then(|abs| Local::read(&abs));
         let edited = now.is_ok_and(|now| {
-            (state.files.get(rel))
+            (state.files.tip(rel))
                 .is_none_or(|tip| (tip.size, tip.mtime_ns) != (now.size, now.mtime_ns))
         });
         let result = if edited {
@@ -648,7 +674,7 @@ fn delete_local_all(ctx: &Ctx, state: &mut SyncState, paths: &[String]) -> (Vec<
         };
         match result {
             Ok(()) => {
-                state.files.remove(rel);
+                state.files.set_tip(rel, None);
                 removed.push(rel.clone());
             }
             Err(err) => {
@@ -665,44 +691,41 @@ fn delete_local_all(ctx: &Ctx, state: &mut SyncState, paths: &[String]) -> (Vec<
 fn make_plan(
     ctx: &Ctx,
     state: &mut SyncState,
-    files: &Files,
-    remote: &HashMap<String, RemoteFile>,
     unreadable: &BTreeMap<String, String>,
+    ignore: &Ignore,
     busy: &HashSet<String>,
     backup: bool,
-    noted: &mut bool,
+    noted: &mut Vec<String>,
+    skipped: &mut HashSet<String>,
 ) -> Plan {
-    let paths: BTreeSet<String> = files
-        .keys()
-        .chain(remote.keys())
-        .chain(state.files.keys())
-        .cloned()
-        .collect();
-    let keep_local = remote.is_empty() && !state.files.is_empty();
+    let keep_local = !state.files.has_clouds() && state.files.synced() > 0;
 
     let mut plan = Plan::default();
     // Files this device holds unchanged, by bucket ETag: a new bucket file
     // with the same bytes is placed from them instead of downloaded.
     let mut sources: HashMap<String, Vec<(String, Local, bool)>> = HashMap::new();
-    for rel in paths {
-        // A worker has it. And not seen is not the same as deleted.
-        if busy.contains(&rel) || under(&rel, unreadable) {
+    // A worker has it. And not seen is not the same as deleted.
+    let hands_off = |rel: &str| busy.contains(rel) || under(rel, unreadable);
+    for rel in state.files.unsettled(backup) {
+        if let Some(ignored) = ignore.matched(&rel) {
+            skipped.insert(ignored.to_string());
             continue;
         }
-        let found = files.get(&rel);
-        let local = found.map(|found| found.local);
+        if hands_off(&rel) {
+            continue;
+        }
+        let Entry { tip, cloud, here: local } = state.files.get(&rel);
         if local.is_some_and(|local| local.size > MAX_FILE_BYTES) {
             if lock(&ctx.oversize_logged).insert(rel.clone()) {
                 logs::append(&format!("sync: skip {rel}: larger than 5 GiB"));
             }
             continue;
         }
-        let tip = state.files.get(&rel);
-        let mut decision = decide(tip, local, remote.get(&rel), keep_local);
+        let mut decision = decide(tip.as_ref(), local, cloud.as_ref(), keep_local);
         if backup {
-            decision = backup_only(decision, newly_sent(tip, remote.get(&rel)));
+            decision = backup_only(decision, newly_sent(tip.as_ref(), cloud.as_ref()));
         }
-        if let (Some(t), Some(l), Decision::Skip | Decision::DeleteLocal) = (tip, local, decision) {
+        if let (Some(t), Some(l), Decision::Skip | Decision::DeleteLocal) = (&tip, local, decision) {
             if is_md5_etag(&t.etag) && t.size > 0 {
                 let rename = decision == Decision::DeleteLocal;
                 sources
@@ -712,43 +735,41 @@ fn make_plan(
             }
         }
         let upload = |rel: String| {
-            found.map(|found| Upload { rel, abs: found.abs.clone(), local: found.local })
+            let (local, abs) = (local?, safe_join(&ctx.root, &rel).ok()?);
+            Some(Upload { rel, abs, local })
         };
         match decision {
             Decision::Skip => {}
             Decision::Upload => plan.uploads.extend(upload(rel)),
-            Decision::Download => plan.downloads.push(Download {
-                remote: remote[&rel].clone(),
-                rel,
-                local,
-                keep_loser: false,
-            }),
+            Decision::Download => {
+                plan.downloads.extend(cloud.map(|remote| Download { remote, rel, local, keep_loser: false }));
+            }
             Decision::DeleteRemote => plan.remote_deletes.push(rel),
             Decision::DeleteLocal => plan.local_deletes.push(rel),
             Decision::Record => {
-                let r = &remote[&rel];
+                let Some(r) = cloud else { continue };
                 let note = local
                     .unwrap_or(Local { size: r.size, mtime_ns: 0 })
-                    .received(r);
-                if tip != Some(&note) {
-                    state.files.insert(rel, note);
-                    *noted = true;
+                    .received(&r);
+                if tip.as_ref() != Some(&note) {
+                    state.files.set_tip(&rel, Some(note));
+                    noted.push(rel);
                 }
             }
             Decision::Forget => {
-                state.files.remove(&rel);
-                *noted = true;
+                state.files.set_tip(&rel, None);
+                noted.push(rel);
             }
             Decision::Compare(different) => {
-                let (Some(l), r) = (local, &remote[&rel]) else { continue };
+                let (Some(l), Some(r)) = (local, cloud) else { continue };
                 let Some(md5) = ctx.known_hash(&rel, l) else {
                     plan.to_hash.push(rel);
                     continue;
                 };
                 if md5.eq_ignore_ascii_case(&r.etag) {
                     // Same bytes on both sides: only remember it.
-                    state.files.insert(rel, l.received(r));
-                    *noted = true;
+                    state.files.set_tip(&rel, Some(l.received(&r)));
+                    noted.push(rel);
                     continue;
                 }
                 let upload_wins = match different {
@@ -761,7 +782,7 @@ fn make_plan(
                     plan.uploads.extend(upload(rel));
                 } else {
                     plan.downloads.push(Download {
-                        remote: r.clone(),
+                        remote: r,
                         rel,
                         local,
                         keep_loser: true,
@@ -774,14 +795,25 @@ fn make_plan(
     let failed = lock(&ctx.copy_failed).clone();
     let (download, place) = plan.downloads.into_iter().partition(|d| failed.contains(&d.rel));
     plan.downloads = place;
+    let wanted: HashSet<String> = (plan.downloads.iter())
+        .filter(|d| d.local.is_none())
+        .map(|d| d.remote.etag.to_ascii_lowercase())
+        .collect();
+    if !wanted.is_empty() {
+        for (md5, rel, local) in state.files.copies_of(&wanted) {
+            if !hands_off(&rel) && ignore.matched(&rel).is_none() {
+                sources.entry(md5).or_default().push((rel, local, false));
+            }
+        }
+    }
     pair_local_moves(&mut plan, sources);
     plan.downloads.extend::<Vec<Download>>(download);
 
     // New local files that may be renamed bucket files need their MD5 first.
     let mut hashed = Vec::new();
     let mut unread = HashMap::new();
-    for (rel, size) in remote_move_candidates(ctx, state, &plan, remote) {
-        match ctx.known_hash(&rel, files[&rel].local) {
+    for (rel, size) in remote_move_candidates(ctx, state, &plan) {
+        match state.files.here(&rel).and_then(|local| ctx.known_hash(&rel, local)) {
             Some(md5) => hashed.push(((rel, size), Ok(md5))),
             None => {
                 unread.insert(rel, size);
@@ -793,7 +825,7 @@ fn make_plan(
         // One of these may be the file that seems deleted: wait for the answer.
         let sizes: HashSet<u64> = unread.values().copied().collect();
         plan.remote_deletes
-            .retain(|rel| !state.files.get(rel).is_some_and(|t| sizes.contains(&t.size)));
+            .retain(|rel| !state.files.tip(rel).is_some_and(|t| sizes.contains(&t.size)));
         plan.uploads.retain(|u| !unread.contains_key(&u.rel));
         plan.to_hash.extend(unread.into_keys());
     }
@@ -853,12 +885,11 @@ fn remote_move_candidates(
     ctx: &Ctx,
     state: &SyncState,
     plan: &Plan,
-    remote: &HashMap<String, RemoteFile>,
 ) -> Vec<(String, u64)> {
     let sizes: HashSet<u64> = plan
         .remote_deletes
         .iter()
-        .filter_map(|rel| state.files.get(rel))
+        .filter_map(|rel| state.files.tip(rel))
         .filter(|t| is_md5_etag(&t.etag) && t.size > 0)
         .map(|t| t.size)
         .collect();
@@ -867,7 +898,7 @@ fn remote_move_candidates(
         .iter()
         .filter(|u| {
             (sizes.contains(&u.local.size) || u.local.size >= REUSE_MIN_BYTES)
-                && !remote.contains_key(&u.rel)
+                && state.files.cloud(&u.rel).is_none()
                 && !failed.contains(&u.rel)
         })
         .map(|u| (u.rel.clone(), u.local.size))
@@ -884,7 +915,7 @@ fn pair_remote_moves(
 ) {
     let mut gone: HashMap<(String, u64), Vec<String>> = HashMap::new();
     for rel in &plan.remote_deletes {
-        if let Some(t) = state.files.get(rel) {
+        if let Some(t) = state.files.tip(rel) {
             if is_md5_etag(&t.etag) {
                 gone.entry((t.etag.to_ascii_lowercase(), t.size))
                     .or_default()
@@ -1117,86 +1148,21 @@ fn with_retries<T>(ctx: &Ctx, mut op: impl FnMut() -> Result<T, String>) -> Resu
     loop {
         match op() {
             Ok(value) => return Ok(value),
-            Err(_) if attempt < TRANSFER_RETRIES && !ctx.stopping() => {
+            // Other bytes now: the same request will not help.
+            Err(err) if attempt < TRANSFER_RETRIES && !ctx.stopping() && !bucket_moved_on(&err) => {
                 attempt += 1;
-                thread::sleep(Duration::from_millis(250 << attempt));
+                // Mostly a kept connection that the store closed: try at once.
+                thread::sleep(Duration::from_millis(if attempt == 1 { 50 } else { 1000 }));
             }
             Err(err) => return Err(err),
         }
     }
 }
 
-/// What a walk of the watch folder found, by path relative to it.
-struct Scan {
-    files: HashMap<String, PathBuf>,
-    folders: BTreeSet<String>,
-    /// Folders and names that could not be read, and why. The reason is
-    /// empty for a folder deleted during the walk.
-    unreadable: BTreeMap<String, String>,
-    /// A folder was deleted during the walk: scan again.
-    vanished: bool,
-}
-
-/// Walk the watch folder. Only the root must be readable: one bad subfolder
-/// is reported, and the rest still syncs.
-fn scan_files(root: &Path) -> Result<Scan, String> {
-    let mut scan = Scan {
-        files: HashMap::new(),
-        folders: BTreeSet::new(),
-        unreadable: BTreeMap::new(),
-        vanished: false,
-    };
-    let mut stack = vec![root.to_path_buf()];
-    while let Some(dir) = stack.pop() {
-        let Err(err) = scan_dir(root, &dir, &mut scan, &mut stack) else {
-            continue;
-        };
-        if dir == root {
-            return Err(format!("read_dir {}: {err}", dir.display()));
-        }
-        let gone = fs::symlink_metadata(&dir)
-            .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
-        scan.vanished |= gone;
-        let reason = if gone { String::new() } else { err.to_string() };
-        scan.unreadable.insert(display_rel(root, &dir), reason);
-    }
-    // A folder that failed half-way: leave out what was already seen.
-    let Scan { files, folders, unreadable, .. } = &mut scan;
-    files.retain(|rel, _| !under(rel, unreadable));
-    folders.retain(|rel| !under(rel, unreadable));
-    Ok(scan)
-}
-
-fn scan_dir(
-    root: &Path,
-    dir: &Path,
-    scan: &mut Scan,
-    stack: &mut Vec<PathBuf>,
-) -> std::io::Result<()> {
-    for entry in fs::read_dir(dir)? {
-        let entry = entry?;
-        if is_ignored(&entry.file_name().to_string_lossy()) {
-            continue;
-        }
-        let ft = entry.file_type()?;
-        let path = entry.path();
-        if !ft.is_dir() && !ft.is_file() {
-            continue;
-        }
-        match normalize_rel_path(path.strip_prefix(root).unwrap_or(&path)) {
-            Ok(rel) if ft.is_dir() => {
-                scan.folders.insert(rel);
-                stack.push(path);
-            }
-            Ok(rel) => {
-                scan.files.insert(rel, path);
-            }
-            Err(reason) => {
-                scan.unreadable.insert(display_rel(root, &path), reason);
-            }
-        }
-    }
-    Ok(())
+/// A download found another version than the one asked for, or none: the file
+/// was replaced or deleted since.
+fn bucket_moved_on(err: &str) -> bool {
+    err.contains("hash mismatch") || err.contains("size mismatch") || err.contains("missing in store")
 }
 
 /// Path under `root` with "/" separators, also for names that can't sync.
@@ -1283,6 +1249,14 @@ fn safe_join(root: &Path, rel: &str) -> Result<PathBuf, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every file under `root` that syncs, and every folder.
+    fn walked(root: &Path) -> (BTreeMap<String, PathBuf>, BTreeSet<String>, index::Index) {
+        let mut table = table::Table::default();
+        let index = index::Index::read(root, &mut table).unwrap();
+        let files = table.unsettled(false).into_iter().map(|rel| (rel.clone(), root.join(rel))).collect();
+        (files, index.folders.clone(), index)
+    }
 
     fn temp_root(tag: &str) -> PathBuf {
         let nanos = std::time::SystemTime::now()
@@ -1459,27 +1433,28 @@ mod tests {
             mtime_ns,
             sent: None,
         };
-        state.files.insert("bucket-only.zip".into(), synced(500, 0));
-        assert_eq!(state.on_disk(), (0, 0));
-        state.files.insert("here.zip".into(), synced(20, 1));
-        assert_eq!(state.on_disk(), (1, 20));
+        state.files.set_tip("bucket-only.zip", Some(synced(500, 0)));
+        assert_eq!(state.files.on_disk(), (0, 0));
+        state.files.set_tip("here.zip", Some(synced(20, 1)));
+        assert_eq!(state.files.on_disk(), (1, 20));
     }
 
     #[test]
     fn quiet_round_needs_a_listing_change() {
         let mut state = SyncState::default();
-        state.files.insert("a.txt".into(), tip("e1"));
-        let mut remote_map = HashMap::from([("a.txt".to_string(), remote("e1"))]);
-        assert!(!remote_differs(&remote_map, &state, &BTreeMap::new()));
-        remote_map.insert("a.txt".into(), remote("e2"));
-        assert!(remote_differs(&remote_map, &state, &BTreeMap::new()));
+        let differs = |state: &SyncState| remote_differs(state, &BTreeMap::new());
+        state.files.set_tip("a.txt", Some(tip("e1")));
+        state.files.set_cloud("a.txt", Some(remote("e1")));
+        assert!(!differs(&state));
+        state.files.set_cloud("a.txt", Some(remote("e2")));
+        assert!(differs(&state));
         let sent = RemoteFile { sent: Some("T1".into()), ..remote("e1") };
-        remote_map.insert("a.txt".into(), sent.clone());
-        assert!(remote_differs(&remote_map, &state, &BTreeMap::new()));
-        state.files.get_mut("a.txt").unwrap().sent = sent.sent;
-        assert!(!remote_differs(&remote_map, &state, &BTreeMap::new()));
-        remote_map.clear();
-        assert!(remote_differs(&remote_map, &state, &BTreeMap::new()));
+        state.files.set_cloud("a.txt", Some(sent.clone()));
+        assert!(differs(&state));
+        state.files.set_tip("a.txt", Some(Synced { sent: sent.sent, ..tip("e1") }));
+        assert!(!differs(&state));
+        state.files.set_cloud("a.txt", None);
+        assert!(differs(&state));
     }
 
     #[test]
@@ -1520,7 +1495,7 @@ mod tests {
         fs::create_dir_all(root.join("sub/nested")).unwrap();
         fs::write(root.join("top.txt"), b"a").unwrap();
         fs::write(root.join("sub/nested/deep.txt"), b"b").unwrap();
-        let files = scan_files(&root).unwrap().files;
+        let files = walked(&root).0;
         assert!(files.contains_key("top.txt"));
         assert!(files.contains_key("sub/nested/deep.txt"));
         let _ = fs::remove_dir_all(root);
@@ -1531,7 +1506,7 @@ mod tests {
         let root = temp_root("scan-tmp");
         fs::write(root.join("a.txt"), b"a").unwrap();
         fs::write(temp_path_for(&root.join("a.txt")), b"partial").unwrap();
-        let files = scan_files(&root).unwrap().files;
+        let files = walked(&root).0;
         assert_eq!(files.keys().collect::<Vec<_>>(), vec!["a.txt"]);
         let _ = fs::remove_dir_all(root);
     }
@@ -1548,25 +1523,25 @@ mod tests {
         let unreadable = BTreeMap::from([("locked/deep".to_string(), "Access is denied.".to_string())]);
         let mut state = SyncState::default();
         for rel in ["locked/deep/a.txt", "locked/deep/b/c.txt", "locked/deeper.txt"] {
-            state.files.insert(rel.into(), tip("e1"));
+            state.files.set_tip(rel, Some(tip("e1")));
         }
-        let mut remote_map = HashMap::new();
         for rel in ["locked/deep/a.txt", "locked/deep/other.txt", "locked/deeper.txt"] {
-            remote_map.insert(rel.to_string(), remote("e1"));
+            state.files.set_cloud(rel, Some(remote("e1")));
         }
-        let files = index::Index::read(&root).unwrap().files;
-        let idle = HashSet::new();
-        let plan = make_plan(&ctx, &mut state, &files, &remote_map, &unreadable, &idle, false, &mut false);
+        index::Index::read(&root, &mut state.files).unwrap();
+        let (idle, all) = (HashSet::new(), Ignore::default());
+        let plan =
+            make_plan(&ctx, &mut state, &unreadable, &all, &idle, false, &mut Vec::new(), &mut HashSet::new());
         let uploads: Vec<_> = plan.uploads.iter().map(|u| u.rel.as_str()).collect();
         assert_eq!(uploads, ["new.txt"]);
         assert!(plan.downloads.is_empty() && plan.local_deletes.is_empty());
         // Outside the folder a missing file still counts as deleted.
         assert_eq!(plan.remote_deletes, ["locked/deeper.txt"]);
-        assert_eq!(state.files.len(), 3);
+        assert_eq!(state.files.synced(), 3);
 
         // Changes under it do not start a scan at every poll.
-        assert!(!remote_differs(&remote_map, &state, &unreadable));
-        assert!(remote_differs(&remote_map, &state, &BTreeMap::new()));
+        assert!(!remote_differs(&state, &unreadable));
+        assert!(remote_differs(&state, &BTreeMap::new()));
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -1581,12 +1556,12 @@ mod tests {
         fs::write(root.join("ok.txt"), b"ok").unwrap();
         fs::write(root.join("a\\b.txt"), b"bad name").unwrap();
         fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
-        let scan = scan_files(&root).unwrap();
+        let (files, _, index) = walked(&root);
         fs::set_permissions(&locked, fs::Permissions::from_mode(0o700)).unwrap();
-        assert_eq!(scan.files.keys().collect::<Vec<_>>(), ["ok.txt"]);
-        assert_eq!(scan.unreadable.keys().collect::<Vec<_>>(), ["a\\b.txt", "locked"]);
-        assert!(!scan.vanished);
-        assert!(scan_files(&root.join("missing")).is_err());
+        assert_eq!(files.keys().collect::<Vec<_>>(), ["ok.txt"]);
+        assert_eq!(index.unreadable.keys().collect::<Vec<_>>(), ["a\\b.txt", "locked"]);
+        assert!(!index.unsure);
+        assert!(index::Index::read(&root.join("missing"), &mut table::Table::default()).is_err());
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -1613,7 +1588,7 @@ mod tests {
             fs::create_dir_all(root.join(dir)).unwrap();
             fs::write(root.join(dir).join("209710"), b"x").unwrap();
         }
-        let files = scan_files(&root).unwrap().files;
+        let files = walked(&root).0;
         assert_eq!(files.keys().collect::<Vec<_>>(), vec!["a.txt"]);
         assert!(is_ignored_path("docs/.DS_Store"));
         assert!(!is_ignored_path("docs/a.txt"));
@@ -1656,7 +1631,7 @@ mod tests {
         for name in ["same.txt", "edited.txt"] {
             fs::write(ctx.root.join(name), b"first").unwrap();
             let tip = Local::read(&ctx.root.join(name)).unwrap().synced("e");
-            state.files.insert(name.into(), tip);
+            state.files.set_tip(name, Some(tip));
         }
         fs::write(ctx.root.join("edited.txt"), b"a newer text").unwrap();
         let paths = ["same.txt".to_string(), "edited.txt".to_string()];
@@ -1664,7 +1639,7 @@ mod tests {
         assert!(!ctx.root.join("same.txt").exists());
         assert_eq!(fs::read(ctx.root.join("edited.txt")).unwrap(), b"a newer text");
         assert_eq!((removed, kept), (vec!["same.txt".to_string()], vec!["edited.txt".to_string()]));
-        assert!(state.files.contains_key("edited.txt"));
+        assert!(state.files.tip("edited.txt").is_some());
         let _ = fs::remove_dir_all(&ctx.root);
     }
 
@@ -1693,15 +1668,17 @@ mod tests {
         let ctx = Ctx::new(root.clone(), SyncApiClient::new("http://127.0.0.1:9", "t"), FileStore::new(), &stop);
         let (md5, _) = hash_file(&root.join("new.bin")).unwrap();
         let mut state = SyncState::default();
-        state.files.insert("old.bin".into(), synced(&md5, 10));
-        let remote_map = HashMap::from([("old.bin".to_string(), remote(&md5))]);
-        let files = index::Index::read(&root).unwrap().files;
-        let (none, idle) = (BTreeMap::new(), HashSet::new());
-        let mut plan = || make_plan(&ctx, &mut state, &files, &remote_map, &none, &idle, false, &mut false);
+        state.files.set_tip("old.bin", Some(synced(&md5, 10)));
+        state.files.set_cloud("old.bin", Some(RemoteFile { size: 10, ..remote(&md5) }));
+        index::Index::read(&root, &mut state.files).unwrap();
+        let here = state.files.here("new.bin").unwrap();
+        let (none, idle, all) = (BTreeMap::new(), HashSet::new(), Ignore::default());
+        let mut plan =
+            || make_plan(&ctx, &mut state, &none, &all, &idle, false, &mut Vec::new(), &mut HashSet::new());
         let first = plan();
         assert_eq!(first.to_hash, ["new.bin"]);
         assert!(first.remote_deletes.is_empty() && first.uploads.is_empty());
-        lock(&ctx.hashes).insert("new.bin".into(), (files["new.bin"].local, md5.clone()));
+        lock(&ctx.hashes).insert("new.bin".into(), (here, md5.clone()));
         let second = plan();
         assert_eq!(second.remote_moves.len(), 1);
         assert!(second.to_hash.is_empty() && second.remote_deletes.is_empty() && second.uploads.is_empty());
@@ -1759,8 +1736,8 @@ mod tests {
     #[test]
     fn renamed_files_become_remote_moves() {
         let mut state = SyncState::default();
-        state.files.insert("old/a.bin".into(), synced(&md5(1), 10));
-        state.files.insert("old/b.bin".into(), synced(&md5(2), 10));
+        state.files.set_tip("old/a.bin", Some(synced(&md5(1), 10)));
+        state.files.set_tip("old/b.bin", Some(synced(&md5(2), 10)));
         let mut plan = Plan {
             uploads: vec![upload("new/a.bin", 10), upload("new/c.bin", 10)],
             remote_deletes: vec!["old/a.bin".into(), "old/b.bin".into()],
@@ -1966,8 +1943,7 @@ mod tests {
             assert!(done, "sync wanted a retry: {said:?}");
         };
         let same_tree = |x: &Path, y: &Path| {
-            let (Scan { files: fx, folders: dx, .. }, Scan { files: fy, folders: dy, .. }) =
-                (scan_files(x).unwrap(), scan_files(y).unwrap());
+            let ((fx, dx, _), (fy, dy, _)) = (walked(x), walked(y));
             assert_eq!(dx, dy, "folders differ");
             let mut kx: Vec<_> = fx.keys().collect();
             let mut ky: Vec<_> = fy.keys().collect();
@@ -2006,8 +1982,8 @@ mod tests {
         sync(&b, &mut sb);
         eprintln!("seed 262 files + 9 MiB: {:?}", started.elapsed());
         same_tree(&a.root, &b.root);
-        assert_eq!(sa.files.len(), 262);
-        assert_eq!(sb.files.len(), 262);
+        assert_eq!(sa.files.synced(), 262);
+        assert_eq!(sb.files.synced(), 262);
 
         // 2. B edits the big file, deletes one note, renames another.
         let mut big = fs::read(b.root.join("docs/deep/big.bin")).unwrap();
@@ -2028,11 +2004,11 @@ mod tests {
         // The state matches the disk and the bucket, so a quiet round does nothing.
         let listed = a.api.list_files().unwrap().files;
         for (tag, ctx, st) in [("A", &a, &sa), ("B", &b, &sb)] {
-            assert_eq!(st.files.len(), listed.len(), "{tag} state size");
-            for (rel, abs) in scan_files(&ctx.root).unwrap().files {
+            assert_eq!(st.files.synced(), listed.len(), "{tag} state size");
+            for (rel, abs) in walked(&ctx.root).0 {
                 let remote = listed.iter().find(|f| f.path == rel).unwrap();
                 let expected = Local::read(&abs).unwrap().synced(&*remote.etag);
-                assert_eq!(st.files[&rel], expected, "{tag} {rel}");
+                assert_eq!(st.files.tip(&rel), Some(expected), "{tag} {rel}");
             }
         }
         // No download temp file is left behind on either side.
@@ -2258,6 +2234,38 @@ mod tests {
             });
             wait_for("whole backlog", 120, &|| count(&rb) == 3000);
 
+            // A small change is there at once, also while nothing else happens.
+            thread::sleep(Duration::from_secs(3));
+            let mut times = Vec::new();
+            let mut arrives = |what: &str, ok: &dyn Fn() -> bool| {
+                let started = Instant::now();
+                while !ok() {
+                    assert!(started.elapsed() < Duration::from_secs(10), "{what}: not after 10 s");
+                    thread::sleep(Duration::from_millis(5));
+                }
+                times.push(started.elapsed());
+                thread::sleep(Duration::from_millis(700));
+            };
+            for i in 0..5 {
+                let (name, text) = (format!("quick{i}.txt"), format!("quick {i}"));
+                for (from, to) in [(&ra, &rb), (&rb, &ra)] {
+                    let there = |path: PathBuf, text: &str| fs::read_to_string(path).is_ok_and(|t| t == text);
+                    fs::write(from.join(&name), &text).unwrap();
+                    arrives("new file", &|| there(to.join(&name), &text));
+                    fs::write(from.join(&name), "edited").unwrap();
+                    arrives("edit", &|| there(to.join(&name), "edited"));
+                    fs::rename(from.join(&name), from.join("quick renamed.txt")).unwrap();
+                    arrives("rename", &|| there(to.join("quick renamed.txt"), "edited") && !to.join(&name).exists());
+                    fs::remove_file(from.join("quick renamed.txt")).unwrap();
+                    arrives("delete", &|| !to.join("quick renamed.txt").exists());
+                }
+            }
+            for (what, skip) in ["new file", "edit", "rename", "delete"].iter().zip(0..) {
+                let mut all: Vec<_> = times.iter().skip(skip).step_by(4).map(|t| t.as_millis()).collect();
+                all.sort();
+                eprintln!("{what} arrives after (ms): {all:?}");
+            }
+
             // Both people work at once, each mostly in their own files.
             let seed = std::env::var("BST_E2E_SEED").ok().and_then(|n| n.parse().ok());
             let mut x: u64 = seed.unwrap_or(42);
@@ -2285,10 +2293,10 @@ mod tests {
                 thread::sleep(Duration::from_millis(roll(50)));
             }
             let tree = |root: &Path| {
-                let scan = scan_files(root).unwrap();
+                let (files, folders, _) = walked(root);
                 let files: BTreeMap<_, _> =
-                    scan.files.iter().map(|(rel, abs)| (rel.clone(), hash_file(abs).ok())).collect();
-                (files, scan.folders)
+                    files.iter().map(|(rel, abs)| (rel.clone(), hash_file(abs).ok())).collect();
+                (files, folders)
             };
             // What only one side touched must end up exactly as it left it.
             let own = |root: &Path, side: &str| {
@@ -2320,9 +2328,9 @@ mod tests {
         fs::write(drive.join("209684"), b"sent by an older version").unwrap();
         let old = ".tmp.driveupload/209684".to_string();
         let url = a.api.sign(Method::Put, std::slice::from_ref(&old)).unwrap();
-        let etag = a.store.put_file(&url[0], &drive.join("209684")).unwrap();
+        let etag = with_retries(&a, || a.store.put_file(&url[0], &drive.join("209684"))).unwrap();
         let known = Local::read(&drive.join("209684")).unwrap().synced(etag);
-        sa.files.insert(old.clone(), known);
+        sa.files.set_tip(&old, Some(known));
         fs::write(drive.join("209710"), noisy(1024 * 1024, 9)).unwrap();
         fs::write(a.root.join("film.mp4.crdownload"), b"half").unwrap();
         fs::write(a.root.join("copied.mp4"), b"half").unwrap();

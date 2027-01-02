@@ -2,12 +2,12 @@
 //! it, or when it has an entry of its own: an empty object named `folder/`.
 //! Only folders without files need one.
 
-use super::client::RemoteFile;
-use super::index::Files;
+use super::ignore::Ignore;
 use super::state::SyncState;
+use super::table::Side;
 use super::{lock, safe_join, under, Ctx, Plan};
 use crate::logs;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
 use std::path::Path;
 
@@ -31,23 +31,24 @@ fn parents(rel: &str) -> impl Iterator<Item = &str> {
     rel.match_indices('/').map(move |(i, _)| &rel[..i])
 }
 
-fn above<'a>(files: impl Iterator<Item = &'a String>) -> HashSet<&'a str> {
-    files.flat_map(|rel| parents(rel)).collect()
+fn above<'a>(paths: impl Iterator<Item = &'a (impl AsRef<str> + ?Sized + 'a)>) -> HashSet<&'a str> {
+    paths.flat_map(|rel| parents(rel.as_ref())).collect()
 }
 
 /// True when a folder came or went in the bucket since the last sync.
 pub(super) fn folders_differ(
     state: &SyncState,
     entries: &BTreeSet<String>,
-    remote: &HashMap<String, RemoteFile>,
     unreadable: &BTreeMap<String, String>,
     stuck: &HashSet<String>,
 ) -> bool {
-    let holds_more = above(remote.keys().chain(entries));
+    let holds_more = above(entries.iter());
+    let holds_files = state.files.folders_with(Side::Cloud, |_| true);
     entries.iter().any(|f| !state.folders.contains(f) && !under(f, unreadable))
         || state.folders.iter().any(|f| {
             !entries.contains(f)
                 && !holds_more.contains(f.as_str())
+                && !holds_files.contains(f)
                 && !under(f, unreadable)
                 && !stuck.contains(f)
         })
@@ -60,30 +61,34 @@ pub(super) fn plan_folders(
     state: &SyncState,
     local: &BTreeSet<String>,
     entries: &BTreeSet<String>,
-    files: &Files,
-    remote: &HashMap<String, RemoteFile>,
+    ignore: &Ignore,
     plan: &Plan,
     unreadable: &BTreeMap<String, String>,
     busy: &HashSet<String>,
 ) -> FolderPlan {
-    let leaves_bucket: HashSet<&String> = (plan.remote_deletes.iter())
+    let leaves_bucket: HashSet<&str> = (plan.remote_deletes.iter())
         .chain(plan.remote_moves.iter().filter_map(|m| m.from.as_ref()))
         // Being deleted or renamed right now.
-        .chain(busy.iter().filter(|rel| !files.contains_key(*rel)))
+        .chain(busy.iter().filter(|rel| state.files.here(rel).is_none()))
+        .map(String::as_str)
         .collect();
-    let leaves_here: HashSet<&String> = (plan.local_deletes.iter())
+    let leaves_here: HashSet<&str> = (plan.local_deletes.iter())
         .chain(plan.local_moves.iter().filter(|m| m.rename).map(|m| &m.from))
+        .map(String::as_str)
         .collect();
     let deleted_here = |rel: &String| state.folders.contains(rel) && !local.contains(rel);
-    let in_bucket = above(remote.keys().chain(entries));
-    let stays_in_bucket = above(
-        (remote.keys().filter(|rel| !leaves_bucket.contains(rel)))
-            .chain(entries.iter().filter(|rel| !deleted_here(rel))),
-    );
-    let stays_here = above(files.keys().filter(|rel| !leaves_here.contains(rel)));
+    // Folders above an entry, and folders with files.
+    let above_entry = above(entries.iter());
+    let above_kept_entry = above(entries.iter().filter(|rel| !deleted_here(rel)));
+    let files = &state.files;
+    let files_in_bucket = files.folders_with(Side::Cloud, |_| true);
+    let files_stay_in_bucket = files.folders_with(Side::Cloud, |rel| !leaves_bucket.contains(rel));
+    let files_stay_here = files.folders_with(Side::Here, |rel| {
+        !leaves_here.contains(rel) && ignore.matched(rel).is_none()
+    });
     let emptied_here = above(leaves_here.iter().copied());
     // As for files: an empty listing after a real sync deletes nothing here.
-    let keep_local = remote.is_empty() && entries.is_empty();
+    let keep_local = !files.has_clouds() && entries.is_empty();
 
     let mut out = FolderPlan::default();
     for folder in (local.iter().chain(entries).chain(&state.folders)).collect::<BTreeSet<_>>() {
@@ -108,12 +113,16 @@ pub(super) fn plan_folders(
             }
             continue;
         }
-        if entry || stays_in_bucket.contains(name) {
+        if entry || above_kept_entry.contains(name) || files_stay_in_bucket.contains(name) {
             out.both.insert(folder.clone());
-        } else if stays_here.contains(name) {
+        } else if files_stay_here.contains(name) {
             // Its files still have to go up: not on both sides yet. Called
             // known now, it would look deleted elsewhere if they go first.
-        } else if (known || emptied_here.contains(name)) && !in_bucket.contains(name) && !keep_local {
+        } else if (known || emptied_here.contains(name))
+            && !above_entry.contains(name)
+            && !files_in_bucket.contains(name)
+            && !keep_local
+        {
             out.remove_local.push(folder.clone());
         } else {
             out.add_entry.push(folder.clone());
@@ -221,24 +230,15 @@ mod tests {
 
     /// Plan with files only in the bucket (`remote`) and here (`files`).
     fn plan(known: &[&str], local: &[&str], entries: &[&str], files: &[&str], remote: &[&str], work: &Plan) -> FolderPlan {
-        let state = SyncState { folders: set(known), ..SyncState::default() };
-        let local_file = super::super::Local { size: 1, mtime_ns: 1 };
-        let found = super::super::index::Found { abs: std::path::PathBuf::new(), local: local_file };
-        let files = files.iter().map(|f| (f.to_string(), found.clone())).collect();
-        let remote = remote
-            .iter()
-            .map(|f| {
-                let file = RemoteFile {
-                    path: f.to_string(),
-                    size: 1,
-                    etag: "e".into(),
-                    modified: String::new(),
-                    sent: None,
-                };
-                (f.to_string(), file)
-            })
-            .collect();
-        plan_folders(&state, &set(local), &set(entries), &files, &remote, work, &BTreeMap::new(), &HashSet::new())
+        let mut state = SyncState { folders: set(known), ..SyncState::default() };
+        for rel in files {
+            state.files.set_here(rel, Some(super::super::Local { size: 1, mtime_ns: 1 }));
+        }
+        for rel in remote {
+            state.files.set_cloud(rel, Some(super::super::client::RemoteFile::folder(rel)));
+        }
+        let (local, entries, all) = (set(local), set(entries), Ignore::default());
+        plan_folders(&state, &local, &entries, &all, work, &BTreeMap::new(), &HashSet::new())
     }
 
     #[test]

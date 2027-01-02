@@ -4,10 +4,11 @@
 
 use super::store::RANGED_MIN_BYTES;
 use super::{lock, Download, Local, LocalMove, Upload};
-use super::{BATCH_FILES, MOVE_BATCH_BYTES, MOVE_BATCH_FILES};
+use super::{BATCH_FILES, MOVE_BATCH_BYTES, MOVE_BATCH_FILES, SMALL_WORKERS};
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::{Condvar, Mutex};
+use std::time::Duration;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Lane {
@@ -23,6 +24,8 @@ pub(super) enum Lane {
 }
 
 const LANES: usize = 6;
+/// An extra worker for small files ends when it had nothing to do this long.
+const HELPER_IDLE: Duration = Duration::from_secs(20);
 /// One worker takes only big files up to this size, so a few huge ones never
 /// block the rest.
 pub(super) const HUGE_BYTES: u64 = 512 * 1024 * 1024;
@@ -105,8 +108,14 @@ struct Inner {
     /// Sorted: the next one is last.
     lanes: [Vec<Task>; LANES],
     busy: HashSet<String>,
+    /// Sizes of the files being read now.
+    reading: Vec<u64>,
     /// Files with a worker, without the ones it only reads.
     running: u64,
+    /// Workers for small files, besides the one that always waits.
+    helpers: usize,
+    /// How many of all these wait for a file now.
+    ready: usize,
     paused: bool,
     closed: bool,
 }
@@ -137,7 +146,16 @@ impl Queue {
         self.changed.notify_all();
     }
 
-    /// Wait for work in `lane`. `None`: the engine stops. `max_bytes` leaves
+    /// True when one more worker should start: nobody is ready for the next
+    /// small file, and it must not wait for the ones on their way.
+    pub fn wants_helper(&self) -> bool {
+        let mut inner = lock(&self.inner);
+        let wanted = !inner.closed && inner.ready == 0 && inner.helpers < SMALL_WORKERS - 1;
+        inner.helpers += usize::from(wanted);
+        wanted
+    }
+
+    /// Wait for work in `lane`. `None`: this worker can end. `max_bytes` leaves
     /// bigger files to the other workers of the lane.
     pub fn take(&self, lane: Lane, max_bytes: u64) -> Option<Vec<Task>> {
         let mut inner = lock(&self.inner);
@@ -145,7 +163,7 @@ impl Queue {
             if inner.closed {
                 return None;
             }
-            let Inner { lanes, busy, paused, running, .. } = &mut *inner;
+            let Inner { lanes, busy, reading, paused, running, .. } = &mut *inner;
             let waiting = &mut lanes[lane as usize];
             let next = waiting.iter().rposition(|task| task.bytes() <= max_bytes);
             // Reading files needs no server.
@@ -165,7 +183,9 @@ impl Queue {
                         batch.extend(waiting.pop());
                     }
                 }
-                if lane != Lane::Hash {
+                if lane == Lane::Hash {
+                    reading.extend(batch.iter().map(Task::bytes));
+                } else {
                     *running += batch.len() as u64;
                 }
                 for task in &batch {
@@ -174,7 +194,19 @@ impl Queue {
                 }
                 return Some(batch);
             }
-            inner = self.changed.wait(inner).unwrap_or_else(|p| p.into_inner());
+            if lane != Lane::Small {
+                inner = self.changed.wait(inner).unwrap_or_else(|p| p.into_inner());
+                continue;
+            }
+            inner.ready += 1;
+            let (back, waited) =
+                self.changed.wait_timeout(inner, HELPER_IDLE).unwrap_or_else(|p| p.into_inner());
+            inner = back;
+            inner.ready -= 1;
+            if waited.timed_out() && inner.lanes[lane as usize].is_empty() && inner.helpers > 0 {
+                inner.helpers -= 1;
+                return None;
+            }
         }
     }
 
@@ -184,6 +216,8 @@ impl Queue {
         inner.busy.remove(&task.key());
         if task.lane() != Lane::Hash {
             inner.running = inner.running.saturating_sub(1);
+        } else if let Some(at) = inner.reading.iter().position(|size| *size == task.bytes()) {
+            inner.reading.swap_remove(at);
         }
         if let Some(key) = task.other_key() {
             inner.busy.remove(key);
@@ -196,6 +230,11 @@ impl Queue {
 
     pub fn busy(&self) -> HashSet<String> {
         lock(&self.inner).busy.clone()
+    }
+
+    /// Sizes of the files being read now: each may be a renamed file.
+    pub fn reading(&self) -> Vec<u64> {
+        lock(&self.inner).reading.clone()
     }
 
     pub fn is_busy(&self, key: &str) -> bool {
@@ -271,6 +310,21 @@ mod tests {
     }
 
     #[test]
+    fn sizes_being_read_are_known_until_the_result_is_in() {
+        let queue = Queue::default();
+        let hash = || Task {
+            work: Work::Hash { rel: "a".into(), abs: PathBuf::new(), local: Local { size: 7, mtime_ns: 1 } },
+            rank: (1, 0),
+        };
+        queue.replace(vec![hash()]);
+        assert!(queue.reading().is_empty());
+        queue.take(Lane::Hash, u64::MAX).unwrap();
+        assert_eq!(queue.reading(), [7]);
+        queue.release(&hash());
+        assert!(queue.reading().is_empty());
+    }
+
+    #[test]
     fn huge_files_leave_one_worker_free() {
         let queue = Queue::default();
         queue.replace(vec![up("huge", HUGE_BYTES * 3, (5, 0)), up("big", RANGED_MIN_BYTES, (1, 0))]);
@@ -305,5 +359,21 @@ mod tests {
             queue.close();
             assert!(worker.join().unwrap());
         });
+    }
+
+    #[test]
+    fn a_small_file_always_finds_a_free_worker() {
+        let queue = Queue::default();
+        // The first worker is busy, so another one starts and waits.
+        queue.replace(vec![up("a", 1, (1, 0))]);
+        assert!(queue.take(Lane::Small, u64::MAX).is_some() && queue.wants_helper());
+        std::thread::scope(|scope| {
+            let helper = scope.spawn(|| queue.take(Lane::Small, u64::MAX).map(|batch| batch[0].key()));
+            std::thread::sleep(Duration::from_millis(50));
+            assert!(!queue.wants_helper(), "one is ready already");
+            queue.replace(vec![up("b", 1, (2, 0))]);
+            assert_eq!(helper.join().unwrap().as_deref(), Some("b"));
+        });
+        assert_eq!((0..100).filter(|_| queue.wants_helper()).count(), SMALL_WORKERS - 2);
     }
 }

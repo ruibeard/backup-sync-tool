@@ -4,21 +4,27 @@
 //! had `size` and `mtime_ns`. Comparing both sides with it tells which side
 //! changed since. No entry means the device has not seen the file yet.
 
+use super::table::Table;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::BTreeSet;
 use std::fs;
+use std::io::{BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Serialize, Deserialize, Default)]
 pub struct SyncState {
     /// The watch folder these entries describe. Empty in older state files.
     #[serde(default)]
     pub root: String,
     #[serde(default)]
-    pub files: HashMap<String, Synced>,
+    pub files: Table,
     /// Folders that were on both sides at the last sync.
     #[serde(default)]
     pub folders: BTreeSet<String>,
+    /// Changed in the bucket by this device, and not yet told to the server.
+    /// Saved, so a restart still tells it. Folders end in "/".
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub untold: BTreeSet<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -34,10 +40,10 @@ pub struct Synced {
 
 impl SyncState {
     pub fn load(path: &Path) -> Self {
-        let Ok(raw) = fs::read_to_string(path) else {
+        let Ok(file) = fs::File::open(path) else {
             return Self::default();
         };
-        serde_json::from_str(&raw).unwrap_or_default()
+        serde_json::from_reader(BufReader::new(file)).unwrap_or_default()
     }
 
     /// Load the state for `root`. State from another folder is dropped: its
@@ -56,22 +62,15 @@ impl SyncState {
         state
     }
 
-    /// Count and bytes of the files on this computer, without the bucket-only
-    /// ones a backup folder notes.
-    pub fn on_disk(&self) -> (u64, u64) {
-        self.files
-            .values()
-            .filter(|f| f.mtime_ns != 0)
-            .fold((0, 0), |(n, bytes), f| (n + 1, bytes + f.size))
-    }
-
     pub fn save(&self, path: &Path) -> Result<(), String> {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).map_err(|e| format!("sync state dir: {e}"))?;
         }
-        let raw = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
         let tmp = path.with_extension("json.tmp");
-        fs::write(&tmp, raw).map_err(|e| format!("sync state write: {e}"))?;
+        let file = fs::File::create(&tmp).map_err(|e| format!("sync state write: {e}"))?;
+        let mut file = BufWriter::new(file);
+        serde_json::to_writer_pretty(&mut file, self).map_err(|e| e.to_string())?;
+        file.flush().map_err(|e| format!("sync state write: {e}"))?;
         fs::rename(&tmp, path).map_err(|e| format!("sync state rename: {e}"))?;
         Ok(())
     }
@@ -103,9 +102,9 @@ mod tests {
             mtime_ns: 42,
             sent: Some("T1".into()),
         };
-        state.files.insert("a/b.txt".into(), synced.clone());
+        state.files.set_tip("a/b.txt", Some(synced.clone()));
         state.save(&path).unwrap();
-        assert_eq!(SyncState::load(&path).files["a/b.txt"], synced);
+        assert_eq!(SyncState::load(&path).files.tip("a/b.txt"), Some(synced));
         let _ = fs::remove_dir_all(dir);
     }
 
@@ -114,20 +113,12 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("bst-state-root-{}", std::process::id()));
         let path = dir.join("state.json");
         let mut state = SyncState::default();
-        state.files.insert(
-            "a.txt".into(),
-            Synced {
-                etag: "e".into(),
-                size: 1,
-                mtime_ns: 1,
-                sent: None,
-            },
-        );
+        state.files.set_tip("a.txt", Some(Synced { etag: "e".into(), size: 1, mtime_ns: 1, sent: None }));
         state.root = "/old".into();
         state.save(&path).unwrap();
-        assert_eq!(SyncState::load_for(&path, "/old").files.len(), 1);
+        assert_eq!(SyncState::load_for(&path, "/old").files.synced(), 1);
         let other = SyncState::load_for(&path, "/new");
-        assert!(other.files.is_empty());
+        assert_eq!(other.files.synced(), 0);
         assert_eq!(other.root, "/new");
         let _ = fs::remove_dir_all(dir);
     }

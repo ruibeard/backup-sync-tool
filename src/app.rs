@@ -634,6 +634,10 @@ fn reduce(state: &mut AppSnapshot, command: AppCommand) {
             mark_synced(state, was);
         }
         AppCommand::Activity(line) => {
+            // Quick work ends without a "Syncing" state.
+            if state.work == WorkState::Idle && matches!(line, Activity::File { done: true, .. }) {
+                state.synced_at = unix_now();
+            }
             if state.activity.back().map(|(_, last)| last) != Some(&line) {
                 state.activity.push_back((unix_now(), line));
                 state.last_event_id += 1;
@@ -785,6 +789,7 @@ mod tests {
         reduce(&mut state, uploaded("Invoices/one.pdf"));
         assert_eq!(state.activity.len(), 1);
         assert_eq!(state.last_event_id, 1);
+        assert!(state.synced_at > 0);
     }
 
     #[test]
