@@ -52,6 +52,4 @@ else
 fi
 # Every release ships Windows + Mac together and is marked Latest.
 gh release edit "$TAG" --prerelease=false --latest
-# The site keeps the newest version number until it is told to look again.
-curl -fsS -m 15 -X POST https://box.rui.cam/api/app-released || echo "warning: could not tell the site about $TAG" >&2
 echo "ok $TAG (windows + mac)"
